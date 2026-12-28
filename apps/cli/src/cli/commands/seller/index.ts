@@ -11,6 +11,7 @@ import { registerSellerAlertsCommand } from './alerts.js';
 import { registerSellerDashboardCommand } from './dashboard.js';
 import { registerSellerMonitorCommands } from './monitor.js';
 import { registerSellerForwardCommand } from './forward.js';
+import { registerSellerReceiptProofCommand } from './receipt-proof.js';
 
 export function registerSellerCommands(program: Command): void {
   const sellerCmd = program
@@ -24,6 +25,7 @@ export function registerSellerCommands(program: Command): void {
   registerSellerStakeCommand(sellerCmd);
   registerSellerPoolCommand(sellerCmd);
   registerSellerForwardCommand(sellerCmd);
+  registerSellerReceiptProofCommand(sellerCmd);
   registerSellerRewardsCommand(sellerCmd);
   registerSellerDoctorCommand(sellerCmd);
   registerSellerAlertsCommand(sellerCmd);

@@ -48,6 +48,8 @@ export interface ChainConfig {
   registryContractAddress?: string;
   depositsContractAddress: string;
   channelsContractAddress: string;
+  /** Optional AntseedWorkers contract address for registered worker attestation and inference receipts. */
+  workersContractAddress?: string;
   /** Optional AntseedFreeUsage contract address for zero-price signed usage. */
   freeUsageContractAddress?: string;
   stakingContractAddress?: string;
@@ -228,6 +230,7 @@ export function resolveChainConfig(overrides?: {
   fallbackRpcUrls?: string[];
   depositsContractAddress?: string;
   channelsContractAddress?: string;
+  workersContractAddress?: string;
   registryContractAddress?: string;
   freeUsageContractAddress?: string;
   stakingContractAddress?: string;
@@ -274,6 +277,7 @@ export function resolveChainConfig(overrides?: {
     ...(resolvedFallbacks !== undefined ? { fallbackRpcUrls: resolvedFallbacks } : {}),
     ...(overrides?.depositsContractAddress ? { depositsContractAddress: overrides.depositsContractAddress } : {}),
     ...(overrides?.channelsContractAddress ? { channelsContractAddress: overrides.channelsContractAddress } : {}),
+    ...(overrides?.workersContractAddress ? { workersContractAddress: overrides.workersContractAddress } : {}),
     ...(overrides?.registryContractAddress ? { registryContractAddress: overrides.registryContractAddress } : {}),
     ...(overrides?.freeUsageContractAddress ? { freeUsageContractAddress: overrides.freeUsageContractAddress } : {}),
     ...(overrides?.stakingContractAddress ? { stakingContractAddress: overrides.stakingContractAddress } : {}),

@@ -13,6 +13,33 @@ import { INFERENCE_RECEIPT_TYPES, makeWorkersDomain } from './signatures.js';
 
 export { INFERENCE_RECEIPT_TYPES, makeWorkersDomain };
 
+import { isCanonicalSignature } from './worker-registration.js';
+
+export {
+  WORKER_LEVEL_SELF,
+  WORKER_LEVEL_DEVICE,
+  WORKER_LEVEL_MEASURED,
+  WORKER_REGISTER_TYPES,
+  WORKER_REVOKE_TYPES,
+  WORKER_BINDING_TYPES,
+  WORKER_BINDING_TYPEHASH,
+  ATTESTOR_ENDORSEMENT_TYPES,
+  ATTESTOR_VOID_TYPES,
+  makeAttestorQuorumDomain,
+  computeWorkerBinding,
+  signWorkerRegister,
+  signWorkerRevoke,
+  signAttestorEndorsement,
+  signAttestorVoid,
+  encodeSelfStatedEvidence,
+  encodeAttestorQuorumEvidence,
+  type WorkerAttestationLevel,
+  type WorkerRegisterMessage,
+  type WorkerRevokeMessage,
+  type AttestorEndorsementMessage,
+  type AttestorVoidMessage,
+} from './worker-registration.js';
+
 /**
  * Inference receipts: fixed-depth (32) Merkle tree of per-request worker-signed
  * EIP-712 receipts (`AntseedWorkers` v1), anchored by the buyer's SpendingAuth
@@ -62,16 +89,6 @@ const MAX_UINT48 = 2 ** 48 - 1;
 const MAX_UINT128 = (1n << 128n) - 1n;
 const MAX_RECEIPTS = 1n << BigInt(RECEIPT_TREE_DEPTH);
 const PROOF_HEX_LENGTH = 2 + RECEIPT_TREE_DEPTH * 64;
-const SECP256K1_ORDER = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
-const SECP256K1_HALF_ORDER = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
-
-function isCanonicalSignature(signature: string): boolean {
-  if (!isHexString(signature, 65)) return false;
-  const r = BigInt(`0x${signature.slice(2, 66)}`);
-  const s = BigInt(`0x${signature.slice(66, 130)}`);
-  const v = Number.parseInt(signature.slice(130, 132), 16);
-  return r > 0n && r < SECP256K1_ORDER && s > 0n && s <= SECP256K1_HALF_ORDER && (v === 27 || v === 28);
-}
 
 /** keccak256(abi.encode(left, right)): two bytes32 words encode as their 64 bytes. */
 function parent(left: string, right: string): string {

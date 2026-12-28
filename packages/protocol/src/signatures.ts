@@ -48,6 +48,36 @@ export const FREE_USAGE_AUTH_TYPES = {
 // EIP-712 Types — AntseedWorkers & AttestorQuorumEvidence
 // =========================================================================
 
+export const WORKER_REGISTER_TYPES = {
+  Register: [
+    { name: 'worker', type: 'address' },
+    { name: 'operator', type: 'address' },
+    { name: 'verifier', type: 'address' },
+    { name: 'evidenceHash', type: 'bytes32' },
+    { name: 'period', type: 'uint256' },
+    { name: 'deadline', type: 'uint256' },
+  ],
+};
+
+export const WORKER_REVOKE_TYPES = {
+  Revoke: [
+    { name: 'worker', type: 'address' },
+    { name: 'period', type: 'uint256' },
+    { name: 'registeredAt', type: 'uint256' },
+    { name: 'deadline', type: 'uint256' },
+  ],
+};
+
+export const WORKER_BINDING_TYPES = {
+  WorkerBinding: [
+    { name: 'chainId', type: 'uint256' },
+    { name: 'registry', type: 'address' },
+    { name: 'worker', type: 'address' },
+    { name: 'operator', type: 'address' },
+    { name: 'period', type: 'uint256' },
+  ],
+};
+
 export const INFERENCE_RECEIPT_TYPES = {
   InferenceReceipt: [
     { name: 'channelId', type: 'bytes32' },
@@ -58,6 +88,26 @@ export const INFERENCE_RECEIPT_TYPES = {
     { name: 'cost', type: 'uint128' },
     { name: 'cumulativeAmount', type: 'uint128' },
     { name: 'servedAt', type: 'uint48' },
+  ],
+};
+
+export const ATTESTOR_ENDORSEMENT_TYPES = {
+  Endorsement: [
+    { name: 'binding', type: 'bytes32' },
+    { name: 'deviceClass', type: 'bytes32' },
+    { name: 'measurement', type: 'bytes32' },
+    { name: 'deviceId', type: 'bytes32' },
+    { name: 'level', type: 'uint8' },
+    { name: 'validUntil', type: 'uint48' },
+    { name: 'reportHash', type: 'bytes32' },
+  ],
+};
+
+export const ATTESTOR_VOID_TYPES = {
+  VoidDevice: [
+    { name: 'registry', type: 'address' },
+    { name: 'deviceId', type: 'bytes32' },
+    { name: 'deadline', type: 'uint256' },
   ],
 };
 
@@ -654,6 +704,15 @@ export function makeFreeUsageDomain(chainId: number, contractAddress: string): T
 export function makeWorkersDomain(chainId: number, contractAddress: string): TypedDataDomain {
   return {
     name: 'AntseedWorkers',
+    version: '1',
+    chainId,
+    verifyingContract: contractAddress,
+  };
+}
+
+export function makeAttestorQuorumDomain(chainId: number, contractAddress: string): TypedDataDomain {
+  return {
+    name: 'AntseedAttestorQuorum',
     version: '1',
     chainId,
     verifyingContract: contractAddress,

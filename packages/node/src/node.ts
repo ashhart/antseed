@@ -104,6 +104,8 @@ import {
   type PaymentMethod,
   DepositsClient,
   ChannelsClient,
+  WorkersClient,
+  WorkerRegistrationCache,
   FreeUsageClient,
   BuyerFreeUsageManager,
   SellerFreeUsageManager,
@@ -295,6 +297,10 @@ export interface NodePaymentsConfig {
    * channel's receipt root with its payment. Unset: no receipts.
    */
   workersAddress?: string;
+  /** Minimum AntseedWorkers attestation level (1 = self-stated, 2 = device, 3 = measured) required before the buyer signs a worker's receipt root. */
+  minWorkerAttestationLevel?: 1 | 2 | 3;
+  /** Allowed AntseedWorkers verifier contract addresses. When set, only receipts from workers registered via one of these verifiers are signed into metadata. */
+  allowedWorkerVerifiers?: string[];
   /** Optional deployed AntseedFreeUsage contract address */
   freeUsageAddress?: string;
   /** USDC token contract address */
@@ -703,6 +709,7 @@ export class AntseedNode extends EventEmitter {
   private _balanceManager: BalanceManager | null = null;
   private _depositsClient: DepositsClient | null = null;
   private _channelsClient: ChannelsClient | null = null;
+  private _buyerWorkerRegistrationCache: WorkerRegistrationCache | null = null;
   private _freeUsageClient: FreeUsageClient | null = null;
   private _buyerFreeUsageManager: BuyerFreeUsageManager | null = null;
   private _sellerFreeUsageManager: SellerFreeUsageManager | null = null;
@@ -1186,6 +1193,8 @@ export class AntseedNode extends EventEmitter {
     this._balanceManager = null;
     this._depositsClient = null;
     this._channelsClient = null;
+    this._buyerWorkerRegistrationCache?.clear();
+    this._buyerWorkerRegistrationCache = null;
     this._freeUsageClient = null;
     this._buyerFreeUsageManager = null;
     this._sellerFreeUsageManager = null;
@@ -2156,6 +2165,9 @@ export class AntseedNode extends EventEmitter {
       maxVideoRequestUsdc: BigInt(payments.maxVideoRequestUsdc ?? "5000000"),  // $5.00 default per video
       disableMetadataV2Services: payments.disableMetadataV2Services ?? false,
       ...(payments.workersAddress ? { workersContractAddress: payments.workersAddress } : {}),
+      ...(payments.workersAddress && this._buyerWorkerRegistrationCache ? { workerRegistrationCache: this._buyerWorkerRegistrationCache } : {}),
+      ...(payments.minWorkerAttestationLevel !== undefined ? { minWorkerAttestationLevel: payments.minWorkerAttestationLevel } : {}),
+      ...(payments.allowedWorkerVerifiers ? { allowedWorkerVerifiers: payments.allowedWorkerVerifiers } : {}),
       dataDir: paymentsDir,
     };
   }
@@ -3027,6 +3039,16 @@ export class AntseedNode extends EventEmitter {
         ...(payments.chainId ? { evmChainId: payments.chainId } : {}),
       });
       debugLog(`[Node] ChannelsClient initialized (contract=${payments.channelsAddress.slice(0, 10)}...)`);
+
+      if (payments.workersAddress) {
+        const sharedWorkersClient = new WorkersClient({
+          rpcUrl: payments.rpcUrl,
+          ...(fallbackRpcUrls ? { fallbackRpcUrls } : {}),
+          contractAddress: payments.workersAddress,
+          ...(payments.chainId ? { evmChainId: payments.chainId } : {}),
+        });
+        this._buyerWorkerRegistrationCache = new WorkerRegistrationCache(sharedWorkersClient);
+      }
 
       const channelsClientRef = this._channelsClient;
       const isOperatorAbi = ["function isOperator(address) view returns (bool)"];

@@ -26,7 +26,14 @@ import {
 } from '@antseed/protocol/signatures';
 import type { SpendingAuthMessage, SpendingAuthMetadata } from '@antseed/protocol/signatures';
 import { makeWorkersDomain } from '@antseed/protocol/inference-receipt';
-import { checkInferenceReceipt } from './inference-receipt-check.js';
+import {
+  checkWorkerRegistrationPolicy,
+  verifyReceiptAppend,
+  type VerifiedReceiptAppend,
+  type WorkerRegistrationCheck,
+} from './inference-receipt-check.js';
+import { WorkersClient } from './workers-client.js';
+import { WorkerRegistrationCache, type WorkerPeriodReader } from './worker-registration-cache.js';
 import { decodeWorkerTail, MAX_WORKERS_PER_CHANNEL, withWorkerAttribution } from '@antseed/protocol/worker-attribution';
 import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
@@ -133,6 +140,10 @@ export interface BuyerPaymentConfig {
    * Unset: receipts are ignored and nothing the buyer signs changes.
    */
   workersContractAddress?: string;
+  minWorkerAttestationLevel?: 1 | 2 | 3;
+  allowedWorkerVerifiers?: string[];
+  workersClient?: WorkerPeriodReader;
+  workerRegistrationCache?: WorkerRegistrationCache;
   dataDir: string;
 }
 
@@ -508,6 +519,9 @@ export class BuyerPaymentManager {
   private readonly _channelsDomain: ReturnType<typeof makeChannelsDomain>;
   /** The AntseedWorkers domain inference receipts are signed in; null when the buyer takes none. */
   private readonly _workersDomain: ReturnType<typeof makeWorkersDomain> | null;
+  private readonly _minWorkerAttestationLevel: 1 | 2 | 3 | undefined;
+  private readonly _allowedWorkerVerifiers: ReadonlySet<string> | undefined;
+  private readonly _workerRegistrationCache: WorkerRegistrationCache | null;
 
   constructor(identity: BuyerIdentity, config: BuyerPaymentConfig, channelStore: BuyerChannelStore, sellerAddressResolver?: SellerAddressResolver) {
     this._identity = identity;
@@ -529,8 +543,50 @@ export class BuyerPaymentManager {
     ) {
       throw new Error(`Invalid workers contract address: ${config.workersContractAddress}`);
     }
+    if (
+      config.minWorkerAttestationLevel !== undefined
+      && (
+        !Number.isInteger(config.minWorkerAttestationLevel)
+        || config.minWorkerAttestationLevel < 1
+        || config.minWorkerAttestationLevel > 3
+      )
+    ) {
+      throw new Error(`Invalid min worker attestation level: ${config.minWorkerAttestationLevel}`);
+    }
+    let allowedWorkerVerifiers: ReadonlySet<string> | undefined;
+    if (config.allowedWorkerVerifiers !== undefined) {
+      if (!Array.isArray(config.allowedWorkerVerifiers) || config.allowedWorkerVerifiers.length === 0) {
+        throw new Error('Invalid worker verifier allowlist: expected a non-empty array of addresses');
+      }
+      const normalized = new Set<string>();
+      for (const verifier of config.allowedWorkerVerifiers) {
+        if (typeof verifier !== 'string' || !isAddress(verifier) || verifier.toLowerCase() === ZeroAddress) {
+          throw new Error(`Invalid worker verifier address: ${verifier}`);
+        }
+        normalized.add(verifier.toLowerCase());
+      }
+      allowedWorkerVerifiers = normalized;
+    }
+    if (
+      (config.minWorkerAttestationLevel !== undefined || config.allowedWorkerVerifiers !== undefined)
+      && !config.workersContractAddress
+    ) {
+      throw new Error('Worker attestation policy requires workersContractAddress');
+    }
     this._workersDomain = config.workersContractAddress
       ? makeWorkersDomain(config.chainId, config.workersContractAddress)
+      : null;
+    this._minWorkerAttestationLevel = config.minWorkerAttestationLevel;
+    this._allowedWorkerVerifiers = allowedWorkerVerifiers;
+    this._workerRegistrationCache = config.workersContractAddress
+      ? (config.workerRegistrationCache ?? new WorkerRegistrationCache(
+          config.workersClient ?? new WorkersClient({
+            rpcUrl: config.rpcUrl,
+            ...(config.fallbackRpcUrls ? { fallbackRpcUrls: config.fallbackRpcUrls } : {}),
+            contractAddress: config.workersContractAddress,
+            evmChainId: config.chainId,
+          }),
+        ))
       : null;
 
     // Hydrate cumulative maps from persisted active sessions
@@ -2087,7 +2143,7 @@ export class BuyerPaymentManager {
    * payment: one that fails a check is left out and the request is paid as
    * it would be without it.
    */
-  private _receiptRootWith(
+  private _verifyReceiptForNeedAuth(
     sellerPeerId: string,
     session: StoredChannel,
     payload: NeedAuthPayload,
@@ -2095,18 +2151,19 @@ export class BuyerPaymentManager {
     acceptedCost: bigint,
     signedCumulative: bigint,
     currentRoot: string | undefined,
-  ): string | undefined {
-    if (!this._workersDomain || !payload.receipt) return undefined;
-    const leftOut = (problem: string): undefined => {
+    nowSecs: number,
+  ): VerifiedReceiptAppend | null {
+    if (!this._workersDomain || !payload.receipt) return null;
+    const leftOut = (problem: string): null => {
       debugWarn(`[BuyerPayment] Inference receipt for request ${payload.requestId ?? '(none)'} from ${sellerPeerId.slice(0, 12)}... left out: ${problem}`);
-      return undefined;
+      return null;
     };
     if (!record?.wireHashes) return leftOut('the buyer holds no hashes of the response');
     if (acceptedCost <= 0n || !hasPositiveCost(payload.lastRequestCost) || BigInt(payload.lastRequestCost!) !== acceptedCost) {
       return leftOut('its cost was not accepted in full');
     }
     try {
-      const checked = checkInferenceReceipt(payload.receipt, {
+      const verified = verifyReceiptAppend(payload.receipt, {
         domain: this._workersDomain,
         channelId: session.sessionId,
         sellerAddress: session.sellerEvmAddr,
@@ -2115,15 +2172,37 @@ export class BuyerPaymentManager {
         cost: acceptedCost,
         signedCumulative,
         currentRoot,
-        nowSecs: Math.floor(Date.now() / 1000),
+        nowSecs,
+        minWorkerLevel: this._minWorkerAttestationLevel,
+        allowedVerifiers: this._allowedWorkerVerifiers,
       });
-      if ('problem' in checked) return leftOut(checked.problem);
-      debugLog(`[BuyerPayment] Inference receipt #${checked.index} for request ${payload.requestId} signed in`);
-      return checked.root;
+      if ('problem' in verified) return leftOut(verified.problem);
+      return verified;
     } catch (err) {
-      // Nothing a seller sends should get here; if it does, the payment still goes ahead.
       return leftOut(err instanceof Error ? err.message : String(err));
     }
+  }
+
+  private _applyReceiptPolicy(
+    sellerPeerId: string,
+    session: StoredChannel,
+    payload: NeedAuthPayload,
+    verified: VerifiedReceiptAppend | null,
+    workerRegistration?: WorkerRegistrationCheck | null,
+  ): string | undefined {
+    if (!verified) return undefined;
+    const checked = checkWorkerRegistrationPolicy(verified, {
+      sellerAddress: session.sellerEvmAddr,
+      workerRegistration,
+      minWorkerLevel: this._minWorkerAttestationLevel,
+      allowedVerifiers: this._allowedWorkerVerifiers,
+    });
+    if ('problem' in checked) {
+      debugWarn(`[BuyerPayment] Inference receipt for request ${payload.requestId ?? '(none)'} from ${sellerPeerId.slice(0, 12)}... left out: ${checked.problem}`);
+      return undefined;
+    }
+    debugLog(`[BuyerPayment] Inference receipt #${checked.index} for request ${payload.requestId} signed in`);
+    return checked.root;
   }
 
   /**
@@ -3012,6 +3091,27 @@ export class BuyerPaymentManager {
         attributedInputTokens = BigInt(imagePromptTokens(requestBilling));
       }
     }
+    // Verify receipt signature and Merkle append proof once locally before any on-chain lookup;
+    // any RPC failure or timeout stays fail-open and never blocks payment.
+    const receiptNowSecs = Math.floor(Date.now() / 1000);
+    const verifiedReceipt = this._verifyReceiptForNeedAuth(
+      sellerPeerId,
+      session,
+      payload,
+      record,
+      verifiedCostDelta,
+      effectiveAmount,
+      this._metadata.get(sellerPeerId)?.receiptRoot,
+      receiptNowSecs,
+    );
+    let workerRegistration: WorkerRegistrationCheck | null | undefined;
+    if (verifiedReceipt?.needsRegistration && this._workerRegistrationCache) {
+      workerRegistration = await this._workerRegistrationCache.lookup(verifiedReceipt.worker, verifiedReceipt.servedAt).catch(() => null);
+      const current = this.getActiveSession(sellerPeerId);
+      if (current?.sessionId !== session.sessionId) return false;
+      session = current;
+    }
+
     const usageMeta = this._advanceUsageMetadata(
       this._metadata.get(sellerPeerId),
       buyerService,
@@ -3031,9 +3131,7 @@ export class BuyerPaymentManager {
     const countedCosts = record ? [[payload.requestId!, verifiedCostDelta] as const] : [];
     const credited = this._creditWorkers(sellerPeerId, usageMeta, signedDelta, countedCosts, effectiveAmount);
     // The response's inference receipt, when the seller sent one the buyer can vouch for, goes into the signed root.
-    const receiptRoot = this._receiptRootWith(
-      sellerPeerId, session, payload, record, verifiedCostDelta, effectiveAmount, credited.metadata.receiptRoot,
-    );
+    const receiptRoot = this._applyReceiptPolicy(sellerPeerId, session, payload, verifiedReceipt, workerRegistration);
     const credit = receiptRoot ? { ...credited, metadata: { ...credited.metadata, receiptRoot } } : credited;
     const newMeta = credit.metadata;
     // Persistence and transport failures must propagate to the connection

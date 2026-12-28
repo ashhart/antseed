@@ -101,6 +101,10 @@
       "import": "./dist/inference-receipt.js",
       "types": "./dist/inference-receipt.d.ts"
     },
+    "./worker-registration": {
+      "import": "./dist/worker-registration.js",
+      "types": "./dist/worker-registration.d.ts"
+    },
     "./model-identity": {
       "import": "./dist/model-identity.js",
       "types": "./dist/model-identity.d.ts"

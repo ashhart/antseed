@@ -13,7 +13,13 @@ import {
   type InferenceReceiptPayload,
   type ReceiptTreeState,
 } from '@antseed/protocol/inference-receipt';
-import { RECEIPT_CLOCK_TOLERANCE_SECS, checkInferenceReceipt, type ReceiptExpectation } from './inference-receipt-check.js';
+import {
+  RECEIPT_CLOCK_TOLERANCE_SECS,
+  checkInferenceReceipt,
+  receiptWorkerLookupTarget,
+  type ReceiptExpectation,
+  type WorkerRegistrationCheck,
+} from './inference-receipt-check.js';
 
 const seller = new Wallet(keccak256(toUtf8Bytes('receipt-check-test-seller')));
 const stranger = new Wallet(keccak256(toUtf8Bytes('receipt-check-test-stranger')));
@@ -133,5 +139,96 @@ describe('checkInferenceReceipt', () => {
     expect(problemOf({ ...frame(receipt()), appendProof: '0x1234' })).toBe('malformed');
     expect(problemOf(frame(receipt({ index: 0n })))).toBe('malformed');
     expect(problemOf(frame(receipt({ index: (1n << 32n) + 1n })))).toBe('malformed');
+  });
+
+  describe('registered workers, attestation levels, and allowed verifiers', () => {
+    const verifierA = `0x${'1a'.repeat(20)}`;
+    const verifierB = `0x${'2b'.repeat(20)}`;
+    const reg = (overrides: Partial<WorkerRegistrationCheck> = {}): WorkerRegistrationCheck => ({
+      worker: stranger.address,
+      operator: seller.address,
+      level: 2,
+      trusted: true,
+      verifier: verifierA,
+      ...overrides,
+    });
+
+    it('accepts a non-seller worker registered for the seller and rejects unregistered or mismatched registrations', () => {
+      const byWorker = frame(receipt({ worker: stranger.address }), emptyReceiptTree(), stranger);
+      const ok = checkInferenceReceipt(byWorker, expected({ workerRegistration: reg() }));
+      expect('root' in ok).toBe(true);
+
+      expect(problemOf(byWorker, { workerRegistration: null })).toBe('worker is not registered for the seller');
+      expect(problemOf(byWorker, { workerRegistration: reg({ operator: stranger.address }) })).toBe('worker is not registered for the seller');
+      expect(problemOf(byWorker, { workerRegistration: reg({ worker: seller.address }) })).toBe('worker is not registered for the seller');
+      // Without minWorkerLevel / allowedVerifiers, an untrusted (voided/distrusted) worker is still registered for its operator.
+      expect(problemOf(byWorker, { workerRegistration: reg({ trusted: false }) })).toBeUndefined();
+    });
+
+    it('enforces minWorkerLevel including trusted status and seller-key registrations', () => {
+      const byWorker = frame(receipt({ worker: stranger.address }), emptyReceiptTree(), stranger);
+      expect(problemOf(byWorker, { workerRegistration: reg({ level: 2, trusted: true }), minWorkerLevel: 2 })).toBeUndefined();
+      expect(problemOf(byWorker, { workerRegistration: reg({ level: 3, trusted: true }), minWorkerLevel: 2 })).toBeUndefined();
+      expect(problemOf(byWorker, { workerRegistration: reg({ level: 1, trusted: true }), minWorkerLevel: 2 })).toBe('worker attestation below required level');
+      expect(problemOf(byWorker, { workerRegistration: reg({ level: 3, trusted: false }), minWorkerLevel: 2 })).toBe('worker attestation below required level');
+      expect(problemOf(byWorker, { workerRegistration: reg({ level: Number.NaN, trusted: true }), minWorkerLevel: 2 })).toBe('worker attestation below required level');
+      expect(problemOf(byWorker, { workerRegistration: reg({ level: 3, trusted: true }), minWorkerLevel: Number.NaN })).toBe('worker attestation below required level');
+
+      // Even the seller's own key must be registered with sufficient level when minWorkerLevel is set.
+      expect(problemOf(frame(receipt()), { minWorkerLevel: 2 })).toBe('worker is not registered for the seller');
+      expect(problemOf(frame(receipt()), {
+        workerRegistration: reg({ worker: seller.address, level: 2, trusted: true }),
+        minWorkerLevel: 2,
+      })).toBeUndefined();
+    });
+
+    it('enforces allowedVerifiers case-insensitively and requires trusted status', () => {
+      const byWorker = frame(receipt({ worker: stranger.address }), emptyReceiptTree(), stranger);
+      const allowed = new Set([verifierA.toLowerCase()]);
+      expect(problemOf(byWorker, { workerRegistration: reg({ verifier: verifierA.toUpperCase().replace('0X', '0x') }), allowedVerifiers: allowed })).toBeUndefined();
+      // Direct callers passing mixed-case addresses in allowedVerifiers also match case-insensitively.
+      const mixedAllowed = new Set([verifierA.toUpperCase().replace('0X', '0x')]);
+      expect(problemOf(byWorker, { workerRegistration: reg({ verifier: verifierA.toLowerCase() }), allowedVerifiers: mixedAllowed })).toBeUndefined();
+      expect(problemOf(byWorker, { workerRegistration: reg({ verifier: verifierB }), allowedVerifiers: allowed })).toBe('worker verifier not allowed');
+      expect(problemOf(byWorker, { workerRegistration: reg({ verifier: verifierA, trusted: false }), allowedVerifiers: allowed })).toBe('worker verifier not allowed');
+      // Empty allowlist imposes no verifier restriction on seller-key receipts.
+      expect(problemOf(frame(receipt()), { allowedVerifiers: new Set() })).toBeUndefined();
+    });
+
+    it('skips registration lookup for seller-key receipts without policy constraints and for invalid fields, signatures, or Merkle proofs', () => {
+      expect(receiptWorkerLookupTarget(frame(receipt()), expected())).toBeNull();
+      expect(receiptWorkerLookupTarget(frame(receipt()), expected({ minWorkerLevel: 2 }))).toEqual({
+        worker: seller.address,
+        servedAt: NOW,
+      });
+      expect(receiptWorkerLookupTarget(
+        frame(receipt({ worker: stranger.address }), emptyReceiptTree(), stranger),
+        expected(),
+      )).toEqual({ worker: stranger.address, servedAt: NOW });
+      // Malformed or mismatched local fields never trigger an RPC lookup.
+      expect(receiptWorkerLookupTarget(
+        frame(receipt({ worker: stranger.address, responseHash: keccak256(toUtf8Bytes('wrong')) }), emptyReceiptTree(), stranger),
+        expected(),
+      )).toBeNull();
+      // Forged worker signature (signed by seller while claiming stranger) never triggers an RPC lookup.
+      expect(receiptWorkerLookupTarget(
+        frame(receipt({ worker: stranger.address }), emptyReceiptTree(), seller),
+        expected(),
+      )).toBeNull();
+      // Invalid Merkle append proof (does not extend currentRoot) never triggers an RPC lookup.
+      expect(receiptWorkerLookupTarget(
+        frame(receipt({ worker: stranger.address }), emptyReceiptTree(), stranger),
+        expected({ currentRoot: keccak256(toUtf8Bytes('different-root')) }),
+      )).toBeNull();
+      // checkInferenceReceipt reports signature/Merkle failures before worker registration failures.
+      expect(problemOf(
+        frame(receipt({ worker: stranger.address }), emptyReceiptTree(), seller),
+        { minWorkerLevel: 2 },
+      )).toBe('not signed by its worker');
+      expect(problemOf(
+        frame(receipt({ worker: stranger.address }), emptyReceiptTree(), stranger),
+        { currentRoot: keccak256(toUtf8Bytes('different-root')), minWorkerLevel: 2 },
+      )).toBe('does not extend the receipts already signed');
+    });
   });
 });

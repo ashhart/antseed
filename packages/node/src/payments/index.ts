@@ -26,6 +26,19 @@ export type { ChannelsClientConfig, ChannelInfo, AgentStats, CloseRequestedEvent
 export { ChainClock } from './chain-clock.js';
 export type { ChainClockOptions } from './chain-clock.js';
 
+// Workers client (AntseedWorkers device registry + inference receipt verification)
+export { WorkersClient, WORKERS_ABI } from './evm/workers-client.js';
+export type {
+  WorkersClientConfig,
+  WorkerPeriod,
+  WorkerPeriodAt,
+  WorkerStatus,
+  WorkerVerifierInfo,
+  ReceiptDeviceInfo,
+} from './evm/workers-client.js';
+export { WorkerRegistrationCache } from '@antseed/buyer-core/worker-registration-cache';
+export type { WorkerPeriodReader, WorkerRegistrationCacheOptions } from '@antseed/buyer-core/worker-registration-cache';
+
 // Free usage client (zero-price signed usage)
 export { FreeUsageClient } from './evm/free-usage-client.js';
 export type { FreeUsageClientConfig, FreeUsageChannelInfo, FreeUsageAgentStats } from './evm/free-usage-client.js';
@@ -92,12 +105,18 @@ export {
   makeDepositsDomain,
   makeFreeUsageDomain,
   makeWorkersDomain,
+  makeAttestorQuorumDomain,
   SPENDING_AUTH_TYPES,
   RESERVE_AUTH_TYPES,
   FREE_USAGE_OPEN_TYPES,
   FREE_USAGE_AUTH_TYPES,
   SET_OPERATOR_TYPES,
+  WORKER_REGISTER_TYPES,
+  WORKER_REVOKE_TYPES,
+  WORKER_BINDING_TYPES,
   INFERENCE_RECEIPT_TYPES,
+  ATTESTOR_ENDORSEMENT_TYPES,
+  ATTESTOR_VOID_TYPES,
   computeMetadataHash,
   encodeMetadata,
   decodeSpendingAuthMetadata,
@@ -243,7 +262,12 @@ export type { BuyerNegotiatorConfig, Handle402Result, NegotiationEmitter } from 
 // Seller payment manager
 export { SellerPaymentManager, DEFAULT_MIN_SETTLE_DELTA_STR } from './seller-payment-manager.js';
 export type { SellerPaymentConfig, ReserveFailure } from './seller-payment-manager.js';
-export { MAX_PENDING_RECEIPTS, SellerReceiptLedger } from './seller-receipt-ledger.js';
+export { MAX_PENDING_RECEIPTS, SellerReceiptLedger, buildStoredReceiptProof } from './seller-receipt-ledger.js';
+export {
+  WORKER_LEVEL_SELF,
+  WORKER_LEVEL_DEVICE,
+  WORKER_LEVEL_MEASURED,
+} from '@antseed/protocol/inference-receipt';
 export type {
   AcceptedAuth,
   InferenceReceiptStore,

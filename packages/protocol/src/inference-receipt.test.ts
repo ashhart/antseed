@@ -4,18 +4,31 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { AbiCoder, Signature, TypedDataEncoder, Wallet, ZeroHash, concat, id, keccak256 } from 'ethers';
+import { AbiCoder, Signature, TypedDataEncoder, Wallet, ZeroHash, concat, id, keccak256, verifyTypedData } from 'ethers';
 import {
+  ATTESTOR_ENDORSEMENT_TYPES,
+  ATTESTOR_VOID_TYPES,
   EMPTY_RECEIPT_ROOT,
   INFERENCE_RECEIPT_TYPES,
   RECEIPT_TREE_DEPTH,
+  WORKER_BINDING_TYPEHASH,
+  WORKER_BINDING_TYPES,
+  WORKER_LEVEL_DEVICE,
+  WORKER_LEVEL_MEASURED,
+  WORKER_LEVEL_SELF,
+  WORKER_REGISTER_TYPES,
+  WORKER_REVOKE_TYPES,
   appendReceiptLeaf,
   appendReceiptToRoot,
+  computeWorkerBinding,
   decodeReceiptProof,
   emptyReceiptTree,
+  encodeAttestorQuorumEvidence,
   encodeReceiptProof,
+  encodeSelfStatedEvidence,
   hashInferenceReceipt,
   inferenceReceiptDigest,
+  makeAttestorQuorumDomain,
   makeWorkersDomain,
   nextReceiptProof,
   parseInferenceReceiptPayload,
@@ -23,7 +36,11 @@ import {
   receiptRootFromProof,
   receiptTreeRoot,
   recoverInferenceReceiptSigner,
+  signAttestorEndorsement,
+  signAttestorVoid,
   signInferenceReceipt,
+  signWorkerRegister,
+  signWorkerRevoke,
   toInferenceReceiptPayload,
   type InferenceReceipt,
   type ReceiptTreeState,
@@ -370,5 +387,153 @@ describe('receipt payload', () => {
     expect(malformed.receipt).toBeUndefined();
     expect(malformed.lastRequestCost).toBe('1000');
     expect(decodeNeedAuth(encodeNeedAuth(needAuth)).receipt).toBeUndefined();
+  });
+});
+
+describe('worker registration and attestor quorum EIP-712 helpers', () => {
+  const registry = testAddress('c0de');
+  const verifier = testAddress('5afe');
+  const attestorDomain = makeAttestorQuorumDomain(8453, verifier);
+  const deviceClass = id('apple-m4-max');
+  const measurement = id('runtime-image-v1');
+  const deviceId = id('machine-01');
+  const reportHash = id('attestation-report-1');
+  const statementHash = id('self-statement-1');
+  const validUntil = SERVED_AT + 86_400;
+  const deadline = BigInt(SERVED_AT + 3_600);
+
+  it('pins worker level constants and every contract typehash verbatim', () => {
+    expect(WORKER_LEVEL_SELF).toBe(1);
+    expect(WORKER_LEVEL_DEVICE).toBe(2);
+    expect(WORKER_LEVEL_MEASURED).toBe(3);
+
+    expect(TypedDataEncoder.from(WORKER_REGISTER_TYPES).encodeType('Register')).toBe(
+      'Register(address worker,address operator,address verifier,bytes32 evidenceHash,uint256 period,uint256 deadline)',
+    );
+    expect(TypedDataEncoder.from(WORKER_REVOKE_TYPES).encodeType('Revoke')).toBe(
+      'Revoke(address worker,uint256 period,uint256 registeredAt,uint256 deadline)',
+    );
+    expect(TypedDataEncoder.from(WORKER_BINDING_TYPES).encodeType('WorkerBinding')).toBe(
+      'WorkerBinding(uint256 chainId,address registry,address worker,address operator,uint256 period)',
+    );
+    expect(WORKER_BINDING_TYPEHASH).toBe(
+      id('WorkerBinding(uint256 chainId,address registry,address worker,address operator,uint256 period)'),
+    );
+    expect(TypedDataEncoder.from(ATTESTOR_ENDORSEMENT_TYPES).encodeType('Endorsement')).toBe(
+      'Endorsement(bytes32 binding,bytes32 deviceClass,bytes32 measurement,bytes32 deviceId,uint8 level,uint48 validUntil,bytes32 reportHash)',
+    );
+    expect(TypedDataEncoder.from(ATTESTOR_VOID_TYPES).encodeType('VoidDevice')).toBe(
+      'VoidDevice(address registry,bytes32 deviceId,uint256 deadline)',
+    );
+    expect(attestorDomain).toEqual({
+      name: 'AntseedAttestorQuorum',
+      version: '1',
+      chainId: 8453,
+      verifyingContract: verifier,
+    });
+  });
+
+  it('computes worker bindings identical to AntseedWorkers.bindingOf', () => {
+    const binding = computeWorkerBinding(8453, registry, workers[0]!.address, seller.address, 2n);
+    const expected = keccak256(coder.encode(
+      ['bytes32', 'uint256', 'address', 'address', 'address', 'uint256'],
+      [WORKER_BINDING_TYPEHASH, 8453n, registry, workers[0]!.address, seller.address, 2n],
+    ));
+    expect(binding).toBe(expected);
+    expect(binding).toBe(TypedDataEncoder.hashStruct('WorkerBinding', WORKER_BINDING_TYPES, {
+      chainId: 8453n,
+      registry,
+      worker: workers[0]!.address,
+      operator: seller.address,
+      period: 2n,
+    }));
+    expect(computeWorkerBinding(8453n, registry.toLowerCase(), workers[0]!.address.toLowerCase(), seller.address.toLowerCase(), 2n)).toBe(binding);
+  });
+
+  it('round-trips Register, Revoke, Endorsement, and VoidDevice signatures', async () => {
+    const registerMsg = {
+      worker: workers[0]!.address,
+      operator: seller.address,
+      verifier,
+      evidenceHash: id('evidence-bytes'),
+      period: 0n,
+      deadline,
+    };
+    const registerSig = signWorkerRegister(workers[0]!, workersDomain, registerMsg);
+    expect(registerSig).toBe(await workers[0]!.signTypedData(workersDomain, WORKER_REGISTER_TYPES, registerMsg));
+    expect(verifyTypedData(workersDomain, WORKER_REGISTER_TYPES, registerMsg, registerSig)).toBe(workers[0]!.address);
+
+    const revokeMsg = {
+      worker: workers[0]!.address,
+      period: 0n,
+      registeredAt: SERVED_AT,
+      deadline,
+    };
+    const revokeSig = signWorkerRevoke(seller, workersDomain, revokeMsg);
+    expect(revokeSig).toBe(await seller.signTypedData(workersDomain, WORKER_REVOKE_TYPES, revokeMsg));
+    expect(verifyTypedData(workersDomain, WORKER_REVOKE_TYPES, revokeMsg, revokeSig)).toBe(seller.address);
+
+    const binding = computeWorkerBinding(8453, registry, workers[0]!.address, seller.address, 0n);
+    const endorsementMsg = {
+      binding,
+      deviceClass,
+      measurement,
+      deviceId,
+      level: WORKER_LEVEL_MEASURED,
+      validUntil,
+      reportHash,
+    };
+    const endorsementSig = signAttestorEndorsement(workers[1]!, attestorDomain, endorsementMsg);
+    expect(endorsementSig).toBe(await workers[1]!.signTypedData(attestorDomain, ATTESTOR_ENDORSEMENT_TYPES, endorsementMsg));
+    expect(verifyTypedData(attestorDomain, ATTESTOR_ENDORSEMENT_TYPES, endorsementMsg, endorsementSig)).toBe(workers[1]!.address);
+
+    const voidMsg = { registry, deviceId, deadline };
+    const voidSig = signAttestorVoid(workers[2]!, attestorDomain, voidMsg);
+    expect(voidSig).toBe(await workers[2]!.signTypedData(attestorDomain, ATTESTOR_VOID_TYPES, voidMsg));
+    expect(verifyTypedData(attestorDomain, ATTESTOR_VOID_TYPES, voidMsg, voidSig)).toBe(workers[2]!.address);
+  });
+
+  it('ABI-encodes SelfStatedEvidence and AttestorQuorumEvidence verbatim', () => {
+    const selfEncoded = encodeSelfStatedEvidence(deviceClass, validUntil, statementHash);
+    const [decodedClass, decodedUntil, decodedStatement] = coder.decode(['bytes32', 'uint48', 'bytes32'], selfEncoded);
+    expect(decodedClass).toBe(deviceClass);
+    expect(Number(decodedUntil)).toBe(validUntil);
+    expect(decodedStatement).toBe(statementHash);
+
+    const binding = computeWorkerBinding(8453, registry, workers[0]!.address, seller.address, 0n);
+    const msg = { binding, deviceClass, measurement, deviceId, level: WORKER_LEVEL_DEVICE, validUntil, reportHash };
+    const sigs = [
+      signAttestorEndorsement(workers[1]!, attestorDomain, msg),
+      signAttestorEndorsement(workers[2]!, attestorDomain, msg),
+    ];
+    const quorumEncoded = encodeAttestorQuorumEvidence(deviceClass, measurement, deviceId, WORKER_LEVEL_DEVICE, validUntil, reportHash, sigs);
+    const [qClass, qMeasurement, qDeviceId, qLevel, qUntil, qReportHash, qSigs] = coder.decode(
+      ['bytes32', 'bytes32', 'bytes32', 'uint8', 'uint48', 'bytes32', 'bytes[]'],
+      quorumEncoded,
+    );
+    expect(qClass).toBe(deviceClass);
+    expect(qMeasurement).toBe(measurement);
+    expect(qDeviceId).toBe(deviceId);
+    expect(Number(qLevel)).toBe(WORKER_LEVEL_DEVICE);
+    expect(Number(qUntil)).toBe(validUntil);
+    expect(qReportHash).toBe(reportHash);
+    expect([...qSigs]).toEqual(sigs);
+  });
+
+  it('rejects malformed addresses, hashes, ranges, levels, and signatures', () => {
+    expect(() => computeWorkerBinding(-1, registry, workers[0]!.address, seller.address, 0n)).toThrow('uint256');
+    expect(() => computeWorkerBinding(8453, '0x1234', workers[0]!.address, seller.address, 0n)).toThrow('address');
+    expect(() => computeWorkerBinding(8453, registry, workers[0]!.address, seller.address, -1n)).toThrow('uint256');
+    expect(() => encodeSelfStatedEvidence('0x1234', validUntil, statementHash)).toThrow('bytes32');
+    expect(() => encodeSelfStatedEvidence(deviceClass, 2 ** 48, statementHash)).toThrow('uint48');
+    expect(() => encodeAttestorQuorumEvidence(deviceClass, measurement, deviceId, 0, validUntil, reportHash, [
+      signInferenceReceipt(workers[0]!, workersDomain, receipts[0]!),
+    ])).toThrow('level');
+    expect(() => encodeAttestorQuorumEvidence(deviceClass, measurement, deviceId, 4, validUntil, reportHash, [
+      signInferenceReceipt(workers[0]!, workersDomain, receipts[0]!),
+    ])).toThrow('level');
+    expect(() => encodeAttestorQuorumEvidence(deviceClass, measurement, deviceId, WORKER_LEVEL_DEVICE, validUntil, reportHash, [])).toThrow('signatures');
+    expect(() => encodeAttestorQuorumEvidence(deviceClass, measurement, deviceId, WORKER_LEVEL_DEVICE, validUntil, reportHash, ['0x1234'])).toThrow('signatures');
+    expect(() => signAttestorVoid(workers[0]!, attestorDomain, { registry: 'not-an-address', deviceId, deadline })).toThrow('address');
   });
 });

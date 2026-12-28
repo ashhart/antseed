@@ -15,6 +15,8 @@ export * from './channel-reconcile.js';
 export * from './base-evm-client.js';
 export * from './deposits-client.js';
 export * from './channels-client.js';
+export * from './workers-client.js';
+export * from './worker-registration-cache.js';
 export * from './seller-address-resolver.js';
 export * from './proxy-mux.js';
 export * from './payment-mux.js';

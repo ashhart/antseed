@@ -308,6 +308,21 @@ export { DepositRelayer, type DepositRelayerConfig, type SweepHandleResult, type
 export { ChannelsClient, type ChannelsClientConfig, type ChannelInfo, type AgentStats } from './payments/evm/channels-client.js';
 export { ChainClock, type ChainClockOptions } from './payments/chain-clock.js';
 export {
+  WorkersClient,
+  WORKERS_ABI,
+  type WorkersClientConfig,
+  type WorkerPeriod,
+  type WorkerPeriodAt,
+  type WorkerStatus,
+  type WorkerVerifierInfo,
+  type ReceiptDeviceInfo,
+} from './payments/evm/workers-client.js';
+export {
+  WorkerRegistrationCache,
+  type WorkerPeriodReader,
+  type WorkerRegistrationCacheOptions,
+} from '@antseed/buyer-core/worker-registration-cache';
+export {
   FreeUsageClient,
   type FreeUsageClientConfig,
   type FreeUsageChannelInfo,
@@ -368,13 +383,19 @@ export {
   makeDepositsDomain,
   makeFreeUsageDomain,
   makeWorkersDomain,
+  makeAttestorQuorumDomain,
   makeUsdcDomain,
   SPENDING_AUTH_TYPES,
   RESERVE_AUTH_TYPES,
   FREE_USAGE_OPEN_TYPES,
   FREE_USAGE_AUTH_TYPES,
   SET_OPERATOR_TYPES,
+  WORKER_REGISTER_TYPES,
+  WORKER_REVOKE_TYPES,
+  WORKER_BINDING_TYPES,
   INFERENCE_RECEIPT_TYPES,
+  ATTESTOR_ENDORSEMENT_TYPES,
+  ATTESTOR_VOID_TYPES,
   RECEIVE_WITH_AUTHORIZATION_TYPES,
   computeMetadataHash,
   encodeMetadata,
@@ -457,7 +478,12 @@ export { FreeTierStakeResolver, MAX_FREE_TIER_COUNTED_POSITIONS } from './paymen
 export type { FreeTierStakePosition, FreeTierStakeReader, FreeTierStakeResolverOptions, FreeTierStakeStanding } from './payments/free-tier-stake-resolver.js';
 export { SellerPaymentManager } from './payments/seller-payment-manager.js';
 export type { SellerPaymentConfig, ReserveFailure } from './payments/seller-payment-manager.js';
-export { MAX_PENDING_RECEIPTS, SellerReceiptLedger } from './payments/seller-receipt-ledger.js';
+export { MAX_PENDING_RECEIPTS, SellerReceiptLedger, buildStoredReceiptProof } from './payments/seller-receipt-ledger.js';
+export {
+  WORKER_LEVEL_SELF,
+  WORKER_LEVEL_DEVICE,
+  WORKER_LEVEL_MEASURED,
+} from '@antseed/protocol/inference-receipt';
 export type {
   AcceptedAuth,
   InferenceReceiptStore,

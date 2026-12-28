@@ -323,6 +323,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
         rpcUrl: resolveBaseRpcUrlOverride() ?? cryptoOverrides?.rpcUrl,
         depositsContractAddress: cryptoOverrides?.depositsContractAddress,
         channelsContractAddress: cryptoOverrides?.channelsContractAddress,
+        workersContractAddress: cryptoOverrides?.workersContractAddress,
         freeUsageContractAddress: cryptoOverrides?.freeUsageContractAddress,
         usdcContractAddress: cryptoOverrides?.usdcContractAddress,
         verificationContractAddress: cryptoOverrides?.verificationContractAddress,
@@ -350,6 +351,13 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
           ...(chainConfig.fallbackRpcUrls ? { fallbackRpcUrls: chainConfig.fallbackRpcUrls } : {}),
           depositsAddress: chainConfig.depositsContractAddress,
           channelsAddress: chainConfig.channelsContractAddress,
+          ...(chainConfig.workersContractAddress ? { workersAddress: chainConfig.workersContractAddress } : {}),
+          ...(config.payments?.minWorkerAttestationLevel !== undefined
+            ? { minWorkerAttestationLevel: config.payments.minWorkerAttestationLevel }
+            : {}),
+          ...(config.payments?.allowedWorkerVerifiers
+            ? { allowedWorkerVerifiers: config.payments.allowedWorkerVerifiers }
+            : {}),
           ...(chainConfig.freeUsageContractAddress ? { freeUsageAddress: chainConfig.freeUsageContractAddress } : {}),
           usdcAddress: chainConfig.usdcContractAddress,
           // Staking + identity registry addresses let the buyer-side node wire

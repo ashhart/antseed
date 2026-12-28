@@ -467,6 +467,7 @@ Relative paths resolve from the config file's directory. See [Provider plugin AP
 |---|---|---|
 | `payments.crypto.chainId` | `base-mainnet` | `base-mainnet`, `base-sepolia` or `base-local` |
 | `payments.crypto.rpcUrl` | public Base RPC | Your Base JSON-RPC endpoint. See [Base RPC](/docs/buyer-config#base-rpc-url). |
+| `payments.crypto.workersContractAddress` | unset | Optional `AntseedWorkers` contract address. Enables per-request signed inference receipts for buyers that opt in, and offline proof export via `antseed seller receipt-proof` |
 | `payments.minBudgetPerRequest` | `"10000"` ($0.01) | Minimum USDC per request, in base units |
 | `payments.suggestedReserveAmount` | `"1000000"` ($1.00) | First reserve suggested to a buyer with no channel, in base units. Kept between `payments.minBudgetPerRequest` and $1.00, the contract's default first-sign cap. A seller of small per-request services can suggest less, so a buyer's deposit reaches more sellers; each new channel still costs the seller gas to open and close. |
 | `payments.minSettleDelta` | `"2000"` ($0.002) | Smallest unsettled amount, in base units, for which the idle settle loop sends a transaction. Closing a channel always settles the full amount. `seller start --min-settle-delta 0.002` overrides it in USDC. |

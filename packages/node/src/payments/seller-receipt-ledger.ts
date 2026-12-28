@@ -141,6 +141,57 @@ function receiptOf(stored: StoredInferenceReceipt): InferenceReceipt {
 
 const sameHex = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
 
+function buildReceiptProofFromAnchor(
+  store: InferenceReceiptStore,
+  domain: TypedDataDomain,
+  channelId: string,
+  anchor: ReceiptAnchor | null,
+  index: number,
+): ReceiptProof | null {
+  if (!anchor || !Number.isSafeInteger(index) || index < 1 || index > anchor.receiptCount) return null;
+  const leaves = store.getInferenceReceipts(channelId, 1, anchor.receiptCount);
+  const stored = leaves[index - 1];
+  if (leaves.length !== anchor.receiptCount || stored?.index !== index) return null;
+  try {
+    const receipt = receiptOf(stored);
+    const anchorAmount = BigInt(anchor.cumulativeAmount);
+    if (receipt.cost > receipt.cumulativeAmount || receipt.cumulativeAmount > anchorAmount) return null;
+    const siblings = receiptProof(leaves.map((leaf) => hashInferenceReceipt(receiptOf(leaf))), BigInt(index));
+    // Checked here as AntseedWorkers.inferenceSigned checks it, so that a store that no longer
+    // holds what was signed gives no proof: the tree, the amount and the worker's signature.
+    // (The buyer's signature was verified when its SpendingAuth was accepted. The contract's
+    // conditions on time are met or not at the moment the proof is used.)
+    const root = receiptRootFromProof(hashInferenceReceipt(receipt), receipt.index, siblings);
+    const signedRoot = readReceiptRoot(anchor.metadata);
+    if (!root || !signedRoot || !sameHex(root, signedRoot)) return null;
+    const signer = recoverInferenceReceiptSigner(domain, receipt, stored.signature);
+    if (!signer || !sameHex(signer, receipt.worker)) return null;
+    return {
+      receipt,
+      workerSignature: stored.signature,
+      siblings,
+      metadata: anchor.metadata,
+      cumulativeAmount: anchorAmount,
+      buyerSignature: anchor.buyerSignature,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reconstruct and locally verify the proof of receipt `index` from a channel's
+ * persisted receipt anchor (works offline and after the channel has closed).
+ */
+export function buildStoredReceiptProof(
+  store: InferenceReceiptStore,
+  domain: TypedDataDomain,
+  channelId: string,
+  index: number,
+): ReceiptProof | null {
+  return buildReceiptProofFromAnchor(store, domain, channelId, store.getInferenceReceiptAnchor(channelId), index);
+}
+
 export class SellerReceiptLedger {
   private readonly _channels = new Map<string, ChannelReceipts>();
 
@@ -233,35 +284,7 @@ export class SellerReceiptLedger {
    */
   proof(channelId: string, accepted: AcceptedAuth, index: number): ReceiptProof | null {
     const { anchor } = this._follow(channelId, accepted);
-    if (!anchor || !Number.isSafeInteger(index) || index < 1 || index > anchor.receiptCount) return null;
-    const leaves = this._store.getInferenceReceipts(channelId, 1, anchor.receiptCount);
-    const stored = leaves[index - 1];
-    if (leaves.length !== anchor.receiptCount || stored?.index !== index) return null;
-    try {
-      const receipt = receiptOf(stored);
-      const anchorAmount = BigInt(anchor.cumulativeAmount);
-      if (receipt.cost > receipt.cumulativeAmount || receipt.cumulativeAmount > anchorAmount) return null;
-      const siblings = receiptProof(leaves.map((leaf) => hashInferenceReceipt(receiptOf(leaf))), BigInt(index));
-      // Checked here as AntseedWorkers.inferenceSigned checks it, so that a store that no longer
-      // holds what was signed gives no proof: the tree, the amount and the worker's signature.
-      // (The buyer's signature was verified when its SpendingAuth was accepted. The contract's
-      // conditions on time are met or not at the moment the proof is used.)
-      const root = receiptRootFromProof(hashInferenceReceipt(receipt), receipt.index, siblings);
-      const signedRoot = readReceiptRoot(anchor.metadata);
-      if (!root || !signedRoot || !sameHex(root, signedRoot)) return null;
-      const signer = recoverInferenceReceiptSigner(this._domain, receipt, stored.signature);
-      if (!signer || !sameHex(signer, receipt.worker)) return null;
-      return {
-        receipt,
-        workerSignature: stored.signature,
-        siblings,
-        metadata: anchor.metadata,
-        cumulativeAmount: anchorAmount,
-        buyerSignature: anchor.buyerSignature,
-      };
-    } catch {
-      return null;
-    }
+    return buildReceiptProofFromAnchor(this._store, this._domain, channelId, anchor, index);
   }
 
   /** The channel's state, brought up to the buyer's latest accepted SpendingAuth. */

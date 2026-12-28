@@ -1,4 +1,4 @@
-import { AbiCoder, type AbstractSigner, isAddress, keccak256, verifyTypedData, ZeroAddress } from 'ethers';
+import { AbiCoder, type AbstractSigner, computeAddress, isAddress, keccak256, type SigningKey, verifyTypedData, ZeroAddress } from 'ethers';
 import type { Identity } from '../p2p/identity.js';
 import type { PaymentMux } from '../p2p/payment-mux.js';
 import type {
@@ -11,6 +11,8 @@ import type {
 } from '../types/protocol.js';
 import { DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS, VIDEO_JOB_HOLD_CODES } from '../types/protocol.js';
 import { ChannelsClient, type ChannelInfo } from './evm/channels-client.js';
+import { WorkersClient } from './evm/workers-client.js';
+import { ChainClock } from './chain-clock.js';
 import {
   SPENDING_AUTH_TYPES,
   RESERVE_AUTH_TYPES,
@@ -30,7 +32,6 @@ import { classifyOnChainChannel, matchesChannelParties, type OnChainChannelState
 import { decodeWorkerTail, workerTailProblem } from '@antseed/protocol/worker-attribution';
 import type { InferenceReceiptPayload } from '@antseed/protocol/inference-receipt';
 import { SellerReceiptLedger, type AcceptedAuth, type ReceiptProof, type ReceiptRequest } from './seller-receipt-ledger.js';
-import { ChainClock } from './chain-clock.js';
 import { isContractSignature, type WorkerPayment } from '../colony-pool/worker-payment.js';
 
 export interface SellerPaymentConfig {
@@ -43,6 +44,15 @@ export interface SellerPaymentConfig {
    * seller-receipt-ledger.ts). Unset: no receipts.
    */
   workersContractAddress?: string;
+  /**
+   * Optional separate worker key registered on AntseedWorkers for this seller.
+   * When set, inference receipts are signed by this key instead of the node's
+   * wallet (allowing direct and facade-backed sellers to issue attested worker
+   * receipts).
+   */
+  receiptWorkerSigner?: { address: string; signingKey: SigningKey };
+  /** Optional pre-configured WorkersClient (used for chain block timestamps). */
+  workersClient?: WorkersClient;
   chainId: number;
   dataDir: string;
   /** Minimum USDC per request (base units). Default: "10000" ($0.01). */
@@ -427,6 +437,8 @@ export class SellerPaymentManager {
   private readonly _latestAuth = new Map<string, LatestAuth>();
   /** Inference receipts, when the AntseedWorkers contract is configured. */
   private readonly _receiptLedger: SellerReceiptLedger | null;
+  private readonly _hasSeparateWorkerSigner: boolean;
+  private readonly _workersClient: WorkersClient | null;
   private readonly _chainClock: ChainClock | null;
   /** This node's wallet is the channels' on-chain seller (no seller contract in front). Known once addresses resolve. */
   private _walletIsSeller = false;
@@ -572,8 +584,27 @@ export class SellerPaymentManager {
     ) {
       throw new Error(`Invalid workers contract address: ${config.workersContractAddress}`);
     }
+    if (config.receiptWorkerSigner !== undefined) {
+      const addr = config.receiptWorkerSigner.address;
+      if (!isAddress(addr) || addr.toLowerCase() === ZeroAddress) {
+        throw new Error(`Invalid receipt worker signer address: ${addr}`);
+      }
+      if (computeAddress(config.receiptWorkerSigner.signingKey).toLowerCase() !== addr.toLowerCase()) {
+        throw new Error(`Receipt worker signer address ${addr} does not match its signingKey`);
+      }
+    }
+    this._hasSeparateWorkerSigner = config.receiptWorkerSigner !== undefined;
+    const receiptSigner = config.receiptWorkerSigner ?? identity.wallet;
     this._receiptLedger = config.workersContractAddress
-      ? new SellerReceiptLedger(identity.wallet, makeWorkersDomain(config.chainId, config.workersContractAddress), channelStore)
+      ? new SellerReceiptLedger(receiptSigner, makeWorkersDomain(config.chainId, config.workersContractAddress), channelStore)
+      : null;
+    this._workersClient = config.workersContractAddress
+      ? (config.workersClient ?? new WorkersClient({
+          rpcUrl: config.rpcUrl,
+          ...(config.fallbackRpcUrls ? { fallbackRpcUrls: config.fallbackRpcUrls } : {}),
+          contractAddress: config.workersContractAddress,
+          evmChainId: config.chainId,
+        }))
       : null;
     const channelsClient = new ChannelsClient({
       rpcUrl: config.rpcUrl,
@@ -583,7 +614,7 @@ export class SellerPaymentManager {
     });
     this._channelsClient = channelsClient;
     this._chainClock = this._receiptLedger
-      ? new ChainClock(() => this._channelsClient.getLatestBlockTimestamp())
+      ? new ChainClock(() => (this._workersClient ?? this._channelsClient).getLatestBlockTimestamp())
       : null;
     // Kick off address resolution in the background; every async call site
     // awaits `_resolvedAddresses` before using the EIP-712 domain or the
@@ -3223,8 +3254,12 @@ export class SellerPaymentManager {
     return this._walletIsSeller || (sessionId !== undefined && this._directSellerChannels.has(sessionId));
   }
 
+  private _canIssueReceiptsFor(sessionId: string | undefined): boolean {
+    return this._hasSeparateWorkerSigner || this._isWalletSellerFor(sessionId);
+  }
+
   private _observeReceipts(channelId: string, metadata: string, cumulativeAmount: bigint, signature: string | undefined): void {
-    if (!this._receiptLedger || !this._isWalletSellerFor(channelId) || !signature) return;
+    if (!this._receiptLedger || !this._canIssueReceiptsFor(channelId) || !signature) return;
     void this._chainClock?.refresh(false);
     try {
       this._receiptLedger.observe(channelId, { metadata, cumulativeAmount, signature });
@@ -3746,16 +3781,20 @@ export class SellerPaymentManager {
 
   /**
    * Whether this seller signs inference receipts: it has an AntseedWorkers
-   * address, and its wallet is the channels' on-chain seller. A buyer takes a
-   * receipt from that address alone, so a node behind a seller contract signs
-   * none.
+   * address, and either uses a separate `receiptWorkerSigner` or its wallet is
+   * the channels' on-chain seller (no seller contract in front).
    */
   get issuesInferenceReceipts(): boolean {
-    return this._receiptLedger !== null && (this._walletIsSeller || this._directSellerChannels.size > 0);
+    return this._receiptLedger !== null && (this._hasSeparateWorkerSigner || this._walletIsSeller || this._directSellerChannels.size > 0);
   }
 
   issuesInferenceReceiptsFor(sessionId: string | undefined): boolean {
-    return this._receiptLedger !== null && this._isWalletSellerFor(sessionId);
+    return this._receiptLedger !== null && this._canIssueReceiptsFor(sessionId);
+  }
+
+  /** WorkersClient for the configured AntseedWorkers contract, or null when unset. */
+  get workersClient(): WorkersClient | null {
+    return this._workersClient;
   }
 
   /**
@@ -3784,7 +3823,7 @@ export class SellerPaymentManager {
    * Synchronous: send the result with the request's NeedAuth without yielding.
    */
   issueInferenceReceipt(sessionId: string, request: ReceiptRequest): InferenceReceiptPayload | null {
-    if (!this._receiptLedger || !this._isWalletSellerFor(sessionId) || !this._spent.has(sessionId)) return null;
+    if (!this._receiptLedger || !this._canIssueReceiptsFor(sessionId) || !this._spent.has(sessionId)) return null;
     try {
       return this._receiptLedger.issue(sessionId, this._acceptedAuth(sessionId), request);
     } catch (err) {

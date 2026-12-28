@@ -479,6 +479,10 @@ export interface PaymentsCLIConfig {
   maxVideoRequestUsdc?: string;
   /** Validity in seconds of the auths the node signs. Default: the node's (900 for a ReserveAuth). */
   defaultAuthDurationSecs?: number;
+  /** Minimum AntseedWorkers attestation level (1, 2, or 3) required before the buyer signs a worker's inference receipt root into SpendingAuth metadata. */
+  minWorkerAttestationLevel?: 1 | 2 | 3;
+  /** Allowed AntseedWorkers verifier contract addresses for buyer receipt verification. */
+  allowedWorkerVerifiers?: string[];
   /**
    * Optional on-chain seller contract (e.g. DiemStakingProxy). When set, the
    * peer publishes it in metadata; buyers verify the binding via
@@ -501,6 +505,8 @@ export interface PaymentsCLIConfig {
     depositsContractAddress?: string;
     /** Deployed AntseedChannels contract address override */
     channelsContractAddress?: string;
+    /** Deployed AntseedWorkers contract address override */
+    workersContractAddress?: string;
     /** Deployed AntseedRegistry contract address */
     registryContractAddress?: string;
     /** Deployed AntseedFreeUsage contract address override */

@@ -130,6 +130,14 @@
     "./worker-e2e": {
       "import": "./dist/worker-e2e.js",
       "types": "./dist/worker-e2e.d.ts"
+    },
+    "./worker-registration-cache": {
+      "import": "./dist/worker-registration-cache.js",
+      "types": "./dist/worker-registration-cache.d.ts"
+    },
+    "./workers-client": {
+      "import": "./dist/workers-client.js",
+      "types": "./dist/workers-client.d.ts"
     }
   }
 }

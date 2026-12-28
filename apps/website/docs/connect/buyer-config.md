@@ -42,6 +42,9 @@ Settings resolve in this order: command-line flags, then environment variables, 
 | `buyer.verifier` | verify, not required | Seller TEE verification; see [Verify a seller's TEE](/docs/verify-tee) |
 | `payments.crypto.chainId` | `base-mainnet` | Chain: `base-mainnet`, `base-sepolia` or `base-local` |
 | `payments.crypto.rpcUrl` | chain default | Base JSON-RPC URL; see [Base RPC URL](#base-rpc-url) |
+| `payments.crypto.workersContractAddress` | unset | Optional `AntseedWorkers` contract address. When set, the buyer opts into signed inference receipts and anchors accepted receipt roots in SpendingAuth metadata v6 |
+| `payments.minWorkerAttestationLevel` | unset | Optional minimum `AntseedWorkers` attestation level (`1` self-stated, `2` device, `3` measured) required before a worker's receipt is anchored. Requires `payments.crypto.workersContractAddress`; non-conforming receipts are omitted without blocking payment |
+| `payments.allowedWorkerVerifiers` | unset | Optional non-empty list of allowed `AntseedWorkers` verifier contract addresses. Requires `payments.crypto.workersContractAddress`; receipts from other or untrusted verifiers are omitted without blocking payment |
 | `payments.maxPerRequestUsdc` | `300000` ($0.30) | Most the buyer authorizes beyond its own cost estimate in one request, in USDC base units |
 | `payments.maxVideoRequestUsdc` | `5000000` ($5.00) | Most one video may cost, in USDC base units |
 | `payments.maxReserveAmountUsdc` | `1000000` ($1.00) | Most the buyer reserves for one payment channel, in USDC base units |

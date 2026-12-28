@@ -49,6 +49,8 @@ export interface CryptoPaymentConfig {
   depositsContractAddress: string;
   /** Deployed AntseedChannels contract address */
   channelsContractAddress: string;
+  /** Optional deployed AntseedWorkers contract address */
+  workersContractAddress?: string;
   /** Optional deployed AntseedFreeUsage contract address */
   freeUsageContractAddress?: string;
   /** USDC token contract address */

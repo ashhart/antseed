@@ -1,3 +1,4 @@
+import { isAddress, ZeroAddress } from 'ethers';
 import type {
   DomainVerificationConfig,
   DomainVerificationMethod,
@@ -775,6 +776,35 @@ function validateNetworkConfig(config: AntseedConfig, errors: string[]): void {
   const authDuration = config.payments.defaultAuthDurationSecs;
   if (authDuration !== undefined && (!Number.isInteger(authDuration) || authDuration < 1)) {
     errors.push('payments.defaultAuthDurationSecs must be an integer >= 1');
+  }
+  const workersAddr = config.payments.crypto?.workersContractAddress;
+  if (
+    workersAddr !== undefined
+    && (typeof workersAddr !== 'string' || !isAddress(workersAddr) || workersAddr.toLowerCase() === ZeroAddress)
+  ) {
+    errors.push('payments.crypto.workersContractAddress must be a valid non-zero EVM address');
+  }
+  const minWorkerLevel = config.payments.minWorkerAttestationLevel;
+  if (
+    minWorkerLevel !== undefined
+    && (!Number.isInteger(minWorkerLevel) || minWorkerLevel < 1 || minWorkerLevel > 3)
+  ) {
+    errors.push('payments.minWorkerAttestationLevel must be an integer 1, 2, or 3');
+  }
+  const allowedVerifiers: unknown = config.payments.allowedWorkerVerifiers;
+  if (allowedVerifiers !== undefined) {
+    if (
+      !Array.isArray(allowedVerifiers)
+      || allowedVerifiers.length === 0
+      || allowedVerifiers.some(
+        (addr) => typeof addr !== 'string' || !isAddress(addr) || addr.toLowerCase() === ZeroAddress,
+      )
+    ) {
+      errors.push('payments.allowedWorkerVerifiers must be a non-empty list of valid non-zero EVM addresses');
+    }
+  }
+  if ((minWorkerLevel !== undefined || allowedVerifiers !== undefined) && workersAddr === undefined) {
+    errors.push('payments.minWorkerAttestationLevel and payments.allowedWorkerVerifiers require payments.crypto.workersContractAddress');
   }
 }
 

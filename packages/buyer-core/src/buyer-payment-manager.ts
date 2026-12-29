@@ -1260,9 +1260,7 @@ export class BuyerPaymentManager {
     const receiptPlan = this._planReceiptDrain(
       sellerPeerId, session, nextCumulative, credit.metadata.receiptRoot,
     );
-    const nextMeta = receiptPlan.receiptRoot && receiptPlan.receiptRoot !== credit.metadata.receiptRoot
-      ? { ...credit.metadata, receiptRoot: receiptPlan.receiptRoot }
-      : credit.metadata;
+    const nextMeta = this._withReceiptRoot(credit.metadata, receiptPlan.receiptRoot);
     const spendingAuth = await this._commitUpdatedSpendingAuth(
       session,
       sellerPeerId,
@@ -2149,6 +2147,15 @@ export class BuyerPaymentManager {
     if (record && !record.costCounted) record.wireHashes = { requestHash, responseHash };
   }
 
+  private _withReceiptRoot(
+    metadata: SpendingAuthMetadata,
+    receiptRoot: string | undefined,
+  ): SpendingAuthMetadata {
+    return receiptRoot && receiptRoot !== metadata.receiptRoot
+      ? { ...metadata, receiptRoot }
+      : metadata;
+  }
+
   private _drainPendingTopUpReceipts(
     sellerPeerId: string,
     sessionId: string,
@@ -2690,9 +2697,7 @@ export class BuyerPaymentManager {
     const receiptPlan = this._planReceiptDrain(
       sellerPeerId, session, newAmount, credit.metadata.receiptRoot,
     );
-    const newMeta = receiptPlan.receiptRoot && receiptPlan.receiptRoot !== credit.metadata.receiptRoot
-      ? { ...credit.metadata, receiptRoot: receiptPlan.receiptRoot }
-      : credit.metadata;
+    const newMeta = this._withReceiptRoot(credit.metadata, receiptPlan.receiptRoot);
     debugLog(
       `[BuyerPayment] signPerRequestAuth #${newMeta.cumulativeRequestCount}: ` +
       `thisReq in=${estimatedInputTokens} out=${estimatedOutputTokens} | ` +
@@ -3166,8 +3171,9 @@ export class BuyerPaymentManager {
       );
       if (!receiptPlan) return false;
       session = receiptPlan.session;
-      const creditWithReceipt = receiptPlan.receiptRoot && receiptPlan.receiptRoot !== credit.metadata.receiptRoot
-        ? { ...credit, metadata: { ...credit.metadata, receiptRoot: receiptPlan.receiptRoot } }
+      const nextMetadata = this._withReceiptRoot(credit.metadata, receiptPlan.receiptRoot);
+      const creditWithReceipt = nextMetadata !== credit.metadata
+        ? { ...credit, metadata: nextMetadata }
         : credit;
       await this._signWorkerCredit(session, sellerPeerId, currentCumulative, creditWithReceipt.metadata, workerCredit, {
         requestId: payload.requestId ?? null,
@@ -3286,8 +3292,9 @@ export class BuyerPaymentManager {
     );
     if (!receiptPlan) return false;
     session = receiptPlan.session;
-    const credit = receiptPlan.receiptRoot && receiptPlan.receiptRoot !== credited.metadata.receiptRoot
-      ? { ...credited, metadata: { ...credited.metadata, receiptRoot: receiptPlan.receiptRoot } }
+    const nextMetadata = this._withReceiptRoot(credited.metadata, receiptPlan.receiptRoot);
+    const credit = nextMetadata !== credited.metadata
+      ? { ...credited, metadata: nextMetadata }
       : credited;
     const newMeta = credit.metadata;
     // Persistence and transport failures must propagate to the connection

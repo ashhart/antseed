@@ -16,6 +16,7 @@ import {
 import {
   RECEIPT_CLOCK_TOLERANCE_SECS,
   checkInferenceReceipt,
+  evaluateInferenceReceipt,
   receiptWorkerLookupTarget,
   type ReceiptExpectation,
   type WorkerRegistrationCheck,
@@ -230,5 +231,115 @@ describe('checkInferenceReceipt', () => {
         { currentRoot: keccak256(toUtf8Bytes('different-root')), minWorkerLevel: 2 },
       )).toBe('does not extend the receipts already signed');
     });
+
+    it('applies worker registration policy before deferring when cumulativeAmount > signedCumulative', () => {
+      const byWorker = frame(receipt({ worker: stranger.address, cumulativeAmount: 150n }), emptyReceiptTree(), stranger);
+      const allowed = new Set([verifierA.toLowerCase()]);
+
+      // Unregistered, low-level, untrusted, or disallowed-verifier receipts are rejected, never deferred.
+      expect(evaluateInferenceReceipt(byWorker, expected({ signedCumulative: 100n }))).toEqual({
+        status: 'rejected',
+        problem: 'worker is not the seller',
+      });
+      expect(evaluateInferenceReceipt(byWorker, expected({ signedCumulative: 100n, workerRegistration: null }))).toEqual({
+        status: 'rejected',
+        problem: 'worker is not registered for the seller',
+      });
+      expect(evaluateInferenceReceipt(byWorker, expected({
+        signedCumulative: 100n,
+        workerRegistration: reg({ level: 1, trusted: true }),
+        minWorkerLevel: 2,
+      }))).toEqual({
+        status: 'rejected',
+        problem: 'worker attestation below required level',
+      });
+      expect(evaluateInferenceReceipt(byWorker, expected({
+        signedCumulative: 100n,
+        workerRegistration: reg({ verifier: verifierB }),
+        allowedVerifiers: allowed,
+      }))).toEqual({
+        status: 'rejected',
+        problem: 'worker verifier not allowed',
+      });
+
+      // Registered, policy-compliant worker receipt defers cleanly and supports chained projectedRoot deferral.
+      const deferred1 = evaluateInferenceReceipt(byWorker, expected({
+        signedCumulative: 100n,
+        workerRegistration: reg({ level: 2, trusted: true, verifier: verifierA }),
+        minWorkerLevel: 2,
+        allowedVerifiers: allowed,
+      }));
+      expect(deferred1.status).toBe('deferred');
+      if (deferred1.status === 'deferred') {
+        const tree1 = appendReceiptLeaf(emptyReceiptTree(), hashInferenceReceipt(receipt({ worker: stranger.address, cumulativeAmount: 150n })));
+        expect(deferred1.receipt.projectedRoot).toBe(receiptTreeRoot(tree1));
+
+        const r2 = receipt({ index: 2n, worker: stranger.address, cumulativeAmount: 200n, requestHash: keccak256(toUtf8Bytes('worker request 2')) });
+        const deferred2 = evaluateInferenceReceipt(
+          frame(r2, tree1, stranger),
+          expected({
+            signedCumulative: 100n,
+            requestHash: r2.requestHash,
+            workerRegistration: reg({ level: 2, trusted: true, verifier: verifierA }),
+            minWorkerLevel: 2,
+            allowedVerifiers: allowed,
+          }),
+          deferred1.receipt.projectedRoot,
+        );
+        expect(deferred2.status).toBe('deferred');
+        if (deferred2.status === 'deferred') {
+          expect(deferred2.receipt.projectedRoot).toBe(receiptTreeRoot(appendReceiptLeaf(tree1, hashInferenceReceipt(r2))));
+        }
+      }
+    });
+  });
+
+  it('defers a receipt only when every check passes except cumulativeAmount > signedCumulative', () => {
+    const valid = frame(receipt({ cumulativeAmount: 150n }));
+    const deferred = evaluateInferenceReceipt(valid, expected({ signedCumulative: 100n }));
+    expect(deferred.status).toBe('deferred');
+    if (deferred.status === 'deferred') {
+      expect(deferred.receipt.index).toBe(1n);
+      expect(deferred.receipt.cumulativeAmount).toBe(150n);
+      expect(deferred.receipt.projectedRoot).toBe(
+        receiptTreeRoot(appendReceiptLeaf(emptyReceiptTree(), hashInferenceReceipt(receipt({ cumulativeAmount: 150n })))),
+      );
+    }
+
+    // Bad signature or bad append proof with cumulativeAmount > signedCumulative is rejected, never deferred.
+    const badSig = frame(receipt({ cumulativeAmount: 150n }), emptyReceiptTree(), stranger);
+    expect(evaluateInferenceReceipt(badSig, expected({ signedCumulative: 100n }))).toEqual({
+      status: 'rejected',
+      problem: 'not signed by its worker',
+    });
+    const wrongRoot = evaluateInferenceReceipt(valid, expected({
+      signedCumulative: 100n,
+      currentRoot: keccak256(toUtf8Bytes('other-root')),
+    }));
+    expect(wrongRoot).toEqual({
+      status: 'rejected',
+      problem: 'does not extend the receipts already signed',
+    });
+
+    // Chained deferral: receipt #2 extends receipt #1's projectedRoot while currentRoot is still undefined.
+    const r1 = receipt({ index: 1n, cumulativeAmount: 150n });
+    const tree1 = appendReceiptLeaf(emptyReceiptTree(), hashInferenceReceipt(r1));
+    const projectedRoot1 = receiptTreeRoot(tree1);
+    const r2 = receipt({ index: 2n, cumulativeAmount: 200n, requestHash: keccak256(toUtf8Bytes('request 2')) });
+    const frame2 = frame(r2, tree1);
+    const exp2 = expected({ signedCumulative: 100n, currentRoot: undefined, requestHash: r2.requestHash });
+    expect(evaluateInferenceReceipt(frame2, exp2)).toEqual({
+      status: 'rejected',
+      problem: 'does not extend the receipts already signed',
+    });
+    const chained = evaluateInferenceReceipt(frame2, exp2, projectedRoot1);
+    expect(chained.status).toBe('deferred');
+    if (chained.status === 'deferred') {
+      expect(chained.receipt.index).toBe(2n);
+      expect(chained.receipt.cumulativeAmount).toBe(200n);
+      expect(chained.receipt.projectedRoot).toBe(
+        receiptTreeRoot(appendReceiptLeaf(tree1, hashInferenceReceipt(r2))),
+      );
+    }
   });
 });

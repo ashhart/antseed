@@ -272,6 +272,313 @@ describe('BuyerPaymentManager inference receipts', () => {
       .toEqual([{ worker: workerAddr.toLowerCase(), cumulativeAmount: COST }]);
   });
 
+  it('retains a verified receipt when a pending top-up caps SpendingAuth and anchors it on receipt-less catch-up without recounting cost', async () => {
+    const store = memoryChannelStore();
+    const manager = newManager(store, {
+      workersContractAddress: WORKERS,
+      maxPerRequestUsdc: 2_500n,
+      maxReserveAmountUsdc: 2_500n,
+    });
+    let onChainDeposit = 2_500n;
+    manager.setChannelDepositReader(async () => onChainDeposit);
+    vi.spyOn(manager, 'getBalance').mockResolvedValue({ available: 50_000_000n, reserved: 0n });
+
+    const sent: SpendingAuthPayload[] = [];
+    const mux = {
+      sendSpendingAuth: (payload: SpendingAuthPayload) => { sent.push(payload); },
+      sendReserveAuth: () => {},
+    } as unknown as PaymentMux;
+    const channelId = await manager.authorizeSpending(SELLER, mux, 2_500n);
+    await manager.handleAuthAck(SELLER, { channelId });
+
+    const seller = new TestSeller();
+
+    // Requests 1 and 2 fit inside the confirmed 2,500 deposit.
+    await pay(manager, mux, channelId, 1, COST, seller.receipt(channelId, 1));
+    seller.tree = seller.next;
+    await pay(manager, mux, channelId, 2, 2n * COST, seller.receipt(channelId, 2));
+    const rootOfTwo = receiptTreeRoot(seller.next);
+    expect(signedRoot(sent)).toBe(rootOfTwo);
+    expect(sent.at(-1)!.cumulativeAmount).toBe('2000');
+    seller.tree = seller.next;
+
+    // Buyer sends a top-up to 5,000 while only 2,500 is confirmed on-chain.
+    await manager.topUpReserve(SELLER, mux);
+    expect(manager.hasPendingReserveAuth(SELLER)).toBe(true);
+
+    // Request 3 takes running total to 3,000 (> confirmed 2,500): SpendingAuth is capped at 2,500.
+    const receipt3 = seller.receipt(channelId, 3);
+    const rootOfThree = receiptTreeRoot(seller.next);
+    await pay(manager, mux, channelId, 3, 3n * COST, receipt3);
+    expect(sent.at(-1)!.cumulativeAmount).toBe('2500');
+    // Receipt #3 cannot be signed at 2,500 yet, so the root remains at receipt #2.
+    expect(signedRoot(sent)).toBe(rootOfTwo);
+    expect(manager.getVerifiedCost(SELLER)).toBe(3_000n);
+    expect(decodeSpendingAuthMetadata(sent.at(-1)!.metadata).cumulativeRequestCount).toBe(3n);
+
+    // The top-up lands on-chain and the seller sends a receipt-less catch-up NeedAuth for 3,000.
+    onChainDeposit = 5_000n;
+    await manager.handleNeedAuth(SELLER, {
+      channelId,
+      requiredCumulativeAmount: '3000',
+      currentAcceptedCumulative: '2500',
+      deposit: '5000',
+    }, mux);
+    expect(sent.at(-1)!.cumulativeAmount).toBe('3000');
+    expect(signedRoot(sent)).toBe(rootOfThree);
+    // Cost and request count must not be recounted when draining the retained receipt.
+    expect(manager.getVerifiedCost(SELLER)).toBe(3_000n);
+    expect(decodeSpendingAuthMetadata(sent.at(-1)!.metadata).cumulativeRequestCount).toBe(3n);
+
+    // Subsequent receipt #4 extends the anchored root cleanly.
+    seller.tree = seller.next;
+    await pay(manager, mux, channelId, 4, 4n * COST, seller.receipt(channelId, 4));
+    expect(sent.at(-1)!.cumulativeAmount).toBe('4000');
+    expect(signedRoot(sent)).toBe(receiptTreeRoot(seller.next));
+  });
+
+  it('never retains forged receipts during a pending top-up cap and clears retained receipts on cleanupSession', async () => {
+    const store = memoryChannelStore();
+    const manager = newManager(store, {
+      workersContractAddress: WORKERS,
+      maxPerRequestUsdc: 2_500n,
+      maxReserveAmountUsdc: 2_500n,
+    });
+    let onChainDeposit = 2_500n;
+    manager.setChannelDepositReader(async () => onChainDeposit);
+    vi.spyOn(manager, 'getBalance').mockResolvedValue({ available: 50_000_000n, reserved: 0n });
+
+    const sent: SpendingAuthPayload[] = [];
+    const mux = {
+      sendSpendingAuth: (payload: SpendingAuthPayload) => { sent.push(payload); },
+      sendReserveAuth: () => {},
+    } as unknown as PaymentMux;
+    const channelId = await manager.authorizeSpending(SELLER, mux, 2_500n);
+    await manager.handleAuthAck(SELLER, { channelId });
+
+    const seller = new TestSeller();
+    await pay(manager, mux, channelId, 1, COST, seller.receipt(channelId, 1));
+    const rootOfOne = receiptTreeRoot(seller.next);
+    seller.tree = seller.next;
+    await pay(manager, mux, channelId, 2, 2n * COST, seller.receipt(channelId, 2));
+    const rootOfTwo = receiptTreeRoot(seller.next);
+    expect(signedRoot(sent)).toBe(rootOfTwo);
+    expect(rootOfTwo).not.toBe(rootOfOne);
+    seller.tree = seller.next;
+
+    await manager.topUpReserve(SELLER, mux);
+
+    // Forged responseHash while capped at 2,500 must NOT be retained.
+    const forgedReceipt = seller.receipt(channelId, 3, { responseHash: hashOf('wrong-response') });
+    await pay(manager, mux, channelId, 3, 3n * COST, forgedReceipt);
+    expect(sent.at(-1)!.cumulativeAmount).toBe('2500');
+    expect(signedRoot(sent)).toBe(rootOfTwo);
+
+    onChainDeposit = 5_000n;
+    await manager.handleNeedAuth(SELLER, {
+      channelId,
+      requiredCumulativeAmount: '3000',
+      currentAcceptedCumulative: '2500',
+      deposit: '5000',
+    }, mux);
+    expect(sent.at(-1)!.cumulativeAmount).toBe('3000');
+    expect(signedRoot(sent)).toBe(rootOfTwo);
+
+    // Verify cleanupSession drops retained pending receipts cleanly.
+    const seller2 = new TestSeller();
+    const store2 = memoryChannelStore();
+    const manager2 = newManager(store2, {
+      workersContractAddress: WORKERS,
+      maxPerRequestUsdc: 1_500n,
+      maxReserveAmountUsdc: 1_500n,
+    });
+    manager2.setChannelDepositReader(async () => 1_500n);
+    vi.spyOn(manager2, 'getBalance').mockResolvedValue({ available: 50_000_000n, reserved: 0n });
+    const sent2: SpendingAuthPayload[] = [];
+    const mux2 = {
+      sendSpendingAuth: (payload: SpendingAuthPayload) => { sent2.push(payload); },
+      sendReserveAuth: () => {},
+    } as unknown as PaymentMux;
+    const ch2 = await manager2.authorizeSpending(SELLER, mux2, 1_500n);
+    await manager2.handleAuthAck(SELLER, { channelId: ch2 });
+    await pay(manager2, mux2, ch2, 1, COST, seller2.receipt(ch2, 1));
+    seller2.tree = seller2.next;
+    await manager2.topUpReserve(SELLER, mux2);
+    await pay(manager2, mux2, ch2, 2, 2n * COST, seller2.receipt(ch2, 2));
+    expect(sent2.at(-1)!.cumulativeAmount).toBe('1500');
+    manager2.cleanupSession(SELLER);
+    const pendingMap = (manager2 as unknown as { _pendingTopUpReceipts: Map<string, unknown> })._pendingTopUpReceipts;
+    expect(pendingMap.size).toBe(0);
+  });
+
+  it('drains retained receipts in signPerRequestAuth once newAmount covers them without recounting cost or usage', async () => {
+    const store = memoryChannelStore();
+    const manager = newManager(store, {
+      workersContractAddress: WORKERS,
+      maxPerRequestUsdc: 2_500n,
+      maxReserveAmountUsdc: 2_500n,
+    });
+    let onChainDeposit = 2_500n;
+    manager.setChannelDepositReader(async () => onChainDeposit);
+    vi.spyOn(manager, 'getBalance').mockResolvedValue({ available: 50_000_000n, reserved: 0n });
+
+    const sent: SpendingAuthPayload[] = [];
+    const mux = {
+      sendSpendingAuth: (payload: SpendingAuthPayload) => { sent.push(payload); },
+      sendReserveAuth: () => {},
+    } as unknown as PaymentMux;
+    const channelId = await manager.authorizeSpending(SELLER, mux, 2_500n);
+    await manager.handleAuthAck(SELLER, { channelId });
+
+    const seller = new TestSeller();
+    await pay(manager, mux, channelId, 1, COST, seller.receipt(channelId, 1));
+    seller.tree = seller.next;
+    await pay(manager, mux, channelId, 2, 2n * COST, seller.receipt(channelId, 2));
+    const rootOfTwo = receiptTreeRoot(seller.next);
+    seller.tree = seller.next;
+
+    await manager.topUpReserve(SELLER, mux);
+
+    // Request 3 crosses the 2,500 confirmed deposit: capped at 2,500 and retained.
+    const receipt3 = seller.receipt(channelId, 3);
+    const rootOfThree = receiptTreeRoot(seller.next);
+    await pay(manager, mux, channelId, 3, 3n * COST, receipt3);
+    expect(sent.at(-1)!.cumulativeAmount).toBe('2500');
+    expect(signedRoot(sent)).toBe(rootOfTwo);
+    expect(manager.getVerifiedCost(SELLER)).toBe(3_000n);
+
+    // Top-up lands on-chain, and buyer signs directly via signPerRequestAuth (e.g. graceful close)
+    // before any seller catch-up NeedAuth arrives.
+    onChainDeposit = 5_000n;
+    await manager.reconcileReserveAmount(SELLER, 5_000n);
+    const { payload } = await manager.signPerRequestAuth(SELLER, {
+      requestId: 'request-3',
+      service: 'chat-model',
+      inputBytes: new Uint8Array(0),
+      outputBytes: new Uint8Array(0),
+    });
+    expect(payload.cumulativeAmount).toBe('3000');
+    expect(readReceiptRoot(payload.metadata)).toBe(rootOfThree);
+    expect(manager.getVerifiedCost(SELLER)).toBe(3_000n);
+    expect(decodeSpendingAuthMetadata(payload.metadata).cumulativeRequestCount).toBe(3n);
+    const pendingMap = (manager as unknown as { _pendingTopUpReceipts: Map<string, unknown> })._pendingTopUpReceipts;
+    expect(pendingMap.size).toBe(0);
+  });
+
+  it('chains two deferred receipts and drains them strictly FIFO across partial and full catch-ups', async () => {
+    const store = memoryChannelStore();
+    const manager = newManager(store, {
+      workersContractAddress: WORKERS,
+      maxPerRequestUsdc: 2_500n,
+      maxReserveAmountUsdc: 2_500n,
+    });
+    // Start with zero available balance so automatic topUpReserve fails and ceiling stays at 2,500
+    // while both requests 3 and 4 arrive, exercising chained deferral via projectedRoot.
+    vi.spyOn(manager, 'getBalance').mockResolvedValue({ available: 0n, reserved: 0n });
+
+    const sent: SpendingAuthPayload[] = [];
+    const mux = {
+      sendSpendingAuth: (payload: SpendingAuthPayload) => { sent.push(payload); },
+      sendReserveAuth: () => {},
+    } as unknown as PaymentMux;
+    const channelId = await manager.authorizeSpending(SELLER, mux, 2_500n);
+    await manager.handleAuthAck(SELLER, { channelId });
+
+    const seller = new TestSeller();
+    await pay(manager, mux, channelId, 1, COST, seller.receipt(channelId, 1));
+    seller.tree = seller.next;
+    await pay(manager, mux, channelId, 2, 2n * COST, seller.receipt(channelId, 2));
+    const rootOfTwo = receiptTreeRoot(seller.next);
+    seller.tree = seller.next;
+
+    // Request 3 (total 3,000) caps at ceiling 2,500 and queues receipt #3.
+    const receipt3 = seller.receipt(channelId, 3);
+    const rootOfThree = receiptTreeRoot(seller.next);
+    await pay(manager, mux, channelId, 3, 3n * COST, receipt3);
+    expect(sent.at(-1)!.cumulativeAmount).toBe('2500');
+    expect(signedRoot(sent)).toBe(rootOfTwo);
+    seller.tree = seller.next;
+
+    // Request 4 (total 4,000, built on receipt #3's tree) cannot advance past 2,500 and queues receipt #4.
+    const receipt4 = seller.receipt(channelId, 4);
+    const rootOfFour = receiptTreeRoot(seller.next);
+    await pay(manager, mux, channelId, 4, 4n * COST, receipt4);
+    expect(sent.at(-1)!.cumulativeAmount).toBe('2500');
+    expect(signedRoot(sent)).toBe(rootOfTwo);
+
+    // A non-monotonic deferred receipt (cumulativeAmount below queued #4's 4,000) is rejected.
+    seller.tree = seller.next;
+    const nonMonotonic = seller.receipt(channelId, 5, { cumulativeAmount: 3_500n });
+    await pay(manager, mux, channelId, 5, 4_500n, nonMonotonic);
+    const pendingMap = (manager as unknown as {
+      _pendingTopUpReceipts: Map<string, { channelId: string; entries: Array<{ index: bigint; cumulativeAmount: bigint }> }>;
+    })._pendingTopUpReceipts;
+    expect(pendingMap.get(SELLER)?.entries.map((e) => [e.index, e.cumulativeAmount])).toEqual([
+      [3n, 3_000n],
+      [4n, 4_000n],
+    ]);
+
+    // Partial catch-up covering 3,500 drains receipt #3 and keeps receipt #4 queued.
+    await manager.reconcileReserveAmount(SELLER, 3_500n);
+    await manager.handleNeedAuth(SELLER, {
+      channelId,
+      requiredCumulativeAmount: '3500',
+      currentAcceptedCumulative: '2500',
+      deposit: '3500',
+    }, mux);
+    expect(sent.at(-1)!.cumulativeAmount).toBe('3500');
+    expect(signedRoot(sent)).toBe(rootOfThree);
+    expect(pendingMap.get(SELLER)?.entries.map((e) => e.index)).toEqual([4n]);
+
+    // Final catch-up covering 4,000 drains receipt #4 and empties the queue.
+    await manager.reconcileReserveAmount(SELLER, 5_000n);
+    await manager.handleNeedAuth(SELLER, {
+      channelId,
+      requiredCumulativeAmount: '4000',
+      currentAcceptedCumulative: '3500',
+      deposit: '5000',
+    }, mux);
+    expect(sent.at(-1)!.cumulativeAmount).toBe('4000');
+    expect(signedRoot(sent)).toBe(rootOfFour);
+    expect(pendingMap.size).toBe(0);
+
+    // Also verify draining both chained receipts in a single catch-up covering both.
+    const store2 = memoryChannelStore();
+    const manager2 = newManager(store2, {
+      workersContractAddress: WORKERS,
+      maxPerRequestUsdc: 2_500n,
+      maxReserveAmountUsdc: 2_500n,
+    });
+    vi.spyOn(manager2, 'getBalance').mockResolvedValue({ available: 0n, reserved: 0n });
+    const sent2: SpendingAuthPayload[] = [];
+    const mux2 = {
+      sendSpendingAuth: (payload: SpendingAuthPayload) => { sent2.push(payload); },
+      sendReserveAuth: () => {},
+    } as unknown as PaymentMux;
+    const ch2 = await manager2.authorizeSpending(SELLER, mux2, 2_500n);
+    await manager2.handleAuthAck(SELLER, { channelId: ch2 });
+    const seller2 = new TestSeller();
+    await pay(manager2, mux2, ch2, 1, COST, seller2.receipt(ch2, 1));
+    seller2.tree = seller2.next;
+    await pay(manager2, mux2, ch2, 2, 2n * COST, seller2.receipt(ch2, 2));
+    seller2.tree = seller2.next;
+    await pay(manager2, mux2, ch2, 3, 3n * COST, seller2.receipt(ch2, 3));
+    seller2.tree = seller2.next;
+    const r4b = seller2.receipt(ch2, 4);
+    const root4b = receiptTreeRoot(seller2.next);
+    await pay(manager2, mux2, ch2, 4, 4n * COST, r4b);
+    await manager2.reconcileReserveAmount(SELLER, 5_000n);
+    await manager2.handleNeedAuth(SELLER, {
+      channelId: ch2,
+      requiredCumulativeAmount: '4000',
+      currentAcceptedCumulative: '2500',
+      deposit: '5000',
+    }, mux2);
+    expect(sent2.at(-1)!.cumulativeAmount).toBe('4000');
+    expect(signedRoot(sent2)).toBe(root4b);
+    expect((manager2 as unknown as { _pendingTopUpReceipts: Map<string, unknown> })._pendingTopUpReceipts.size).toBe(0);
+  });
+
   it('refuses a workers contract address that is not a non-zero address', () => {
     expect(() => newManager(memoryChannelStore(), { workersContractAddress: '0x1234' })).toThrow('Invalid workers contract address');
     expect(() => newManager(memoryChannelStore(), { workersContractAddress: ZeroAddress })).toThrow('Invalid workers contract address');
@@ -472,6 +779,88 @@ describe('BuyerPaymentManager inference receipts', () => {
       expect(signedRoot(sent)).toBeUndefined();
       expect(sent.at(-1)!.cumulativeAmount).toBe(COST.toString());
       expect(periodAt).not.toHaveBeenCalled();
+    });
+
+    it('never defers an unattested worker receipt during a pending top-up cap, and defers + drains attested chained worker receipts', async () => {
+      // Case 1: worker fails attestation policy during a pending top-up cap -> never queued or anchored on catch-up.
+      const unattestedPeriodAt = vi.fn<WorkerPeriodReader['periodAt']>().mockResolvedValue(periodAtResult({ level: 1, trusted: true }));
+      const unattestedManager = newManager(memoryChannelStore(), {
+        workersContractAddress: WORKERS,
+        minWorkerAttestationLevel: 2,
+        maxPerRequestUsdc: 1_500n,
+        maxReserveAmountUsdc: 1_500n,
+        workersClient: { periodAt: unattestedPeriodAt },
+      });
+      vi.spyOn(unattestedManager, 'getBalance').mockResolvedValue({ available: 0n, reserved: 0n });
+      const unattestedSent: SpendingAuthPayload[] = [];
+      const unattestedMux = {
+        sendSpendingAuth: (payload: SpendingAuthPayload) => { unattestedSent.push(payload); },
+        sendReserveAuth: () => {},
+      } as unknown as PaymentMux;
+      const ch1 = await unattestedManager.authorizeSpending(SELLER, unattestedMux, 1_500n);
+      await unattestedManager.handleAuthAck(SELLER, { channelId: ch1 });
+      const seller1 = new TestSeller();
+      await pay(unattestedManager, unattestedMux, ch1, 1, COST, seller1.receipt(ch1, 1, {}, workerWallet));
+      expect(signedRoot(unattestedSent)).toBeUndefined();
+      // Request 2 crosses 1,500 ceiling: unattested worker receipt must NOT be retained.
+      await pay(unattestedManager, unattestedMux, ch1, 2, 2n * COST, seller1.receipt(ch1, 2, {}, workerWallet));
+      expect(unattestedSent.at(-1)!.cumulativeAmount).toBe('1500');
+      expect((unattestedManager as unknown as { _pendingTopUpReceipts: Map<string, unknown> })._pendingTopUpReceipts.size).toBe(0);
+      await unattestedManager.reconcileReserveAmount(SELLER, 5_000n);
+      await unattestedManager.handleNeedAuth(SELLER, {
+        channelId: ch1,
+        requiredCumulativeAmount: '2000',
+        currentAcceptedCumulative: '1500',
+        deposit: '5000',
+      }, unattestedMux);
+      expect(unattestedSent.at(-1)!.cumulativeAmount).toBe('2000');
+      expect(signedRoot(unattestedSent)).toBeUndefined();
+
+      // Case 2: attested worker passes policy -> chained receipts #3 and #4 defer cleanly and drain on catch-up with cached lookup.
+      const attestedPeriodAt = vi.fn<WorkerPeriodReader['periodAt']>().mockResolvedValue(periodAtResult({ level: 3, trusted: true, verifier: verifierA }));
+      const attestedManager = newManager(memoryChannelStore(), {
+        workersContractAddress: WORKERS,
+        minWorkerAttestationLevel: 2,
+        allowedWorkerVerifiers: [verifierA],
+        maxPerRequestUsdc: 2_500n,
+        maxReserveAmountUsdc: 2_500n,
+        workersClient: { periodAt: attestedPeriodAt },
+      });
+      vi.spyOn(attestedManager, 'getBalance').mockResolvedValue({ available: 0n, reserved: 0n });
+      const attestedSent: SpendingAuthPayload[] = [];
+      const attestedMux = {
+        sendSpendingAuth: (payload: SpendingAuthPayload) => { attestedSent.push(payload); },
+        sendReserveAuth: () => {},
+      } as unknown as PaymentMux;
+      const ch2 = await attestedManager.authorizeSpending(SELLER, attestedMux, 2_500n);
+      await attestedManager.handleAuthAck(SELLER, { channelId: ch2 });
+      const seller2 = new TestSeller();
+      await pay(attestedManager, attestedMux, ch2, 1, COST, seller2.receipt(ch2, 1, {}, workerWallet));
+      seller2.tree = seller2.next;
+      await pay(attestedManager, attestedMux, ch2, 2, 2n * COST, seller2.receipt(ch2, 2, {}, workerWallet));
+      const rootOfTwo = receiptTreeRoot(seller2.next);
+      expect(signedRoot(attestedSent)).toBe(rootOfTwo);
+      seller2.tree = seller2.next;
+
+      // Requests 3 and 4 cross the 2,500 ceiling: both defer via _planReceiptTransition (including accountForResponseWithoutFullAdvance).
+      await pay(attestedManager, attestedMux, ch2, 3, 3n * COST, seller2.receipt(ch2, 3, {}, workerWallet));
+      seller2.tree = seller2.next;
+      await pay(attestedManager, attestedMux, ch2, 4, 4n * COST, seller2.receipt(ch2, 4, {}, workerWallet));
+      const rootOfFour = receiptTreeRoot(seller2.next);
+      expect(attestedSent.at(-1)!.cumulativeAmount).toBe('2500');
+      expect(signedRoot(attestedSent)).toBe(rootOfTwo);
+      expect(attestedPeriodAt).toHaveBeenCalledTimes(1);
+
+      await attestedManager.reconcileReserveAmount(SELLER, 5_000n);
+      await attestedManager.handleNeedAuth(SELLER, {
+        channelId: ch2,
+        requiredCumulativeAmount: '4000',
+        currentAcceptedCumulative: '2500',
+        deposit: '5000',
+      }, attestedMux);
+      expect(attestedSent.at(-1)!.cumulativeAmount).toBe('4000');
+      expect(signedRoot(attestedSent)).toBe(rootOfFour);
+      expect((attestedManager as unknown as { _pendingTopUpReceipts: Map<string, unknown> })._pendingTopUpReceipts.size).toBe(0);
     });
   });
 });

@@ -25,11 +25,11 @@ import {
   readReceiptRoot,
 } from '@antseed/protocol/signatures';
 import type { SpendingAuthMessage, SpendingAuthMetadata } from '@antseed/protocol/signatures';
-import { makeWorkersDomain } from '@antseed/protocol/inference-receipt';
+import { appendReceiptToRoot, makeWorkersDomain } from '@antseed/protocol/inference-receipt';
 import {
-  checkWorkerRegistrationPolicy,
+  finalizeReceiptEvaluation,
   verifyReceiptAppend,
-  type VerifiedReceiptAppend,
+  type DeferredInferenceReceipt,
   type WorkerRegistrationCheck,
 } from './inference-receipt-check.js';
 import { WorkersClient } from './workers-client.js';
@@ -62,6 +62,8 @@ import { WorkerDeliveryTracker, type WorkerDelivery } from './worker-delivery-tr
 
 /** Default tolerance: accept seller claims up to 1.4x buyer's estimate. */
 const DEFAULT_COST_TOLERANCE = 1.4;
+/** Bounded per-channel queue of verified receipts waiting for a pending top-up to raise the signed cumulative. */
+const MAX_PENDING_TOPUP_RECEIPTS = 32;
 /** Remaining headroom that triggers the first top-up (35% of the initial reserve). */
 const INITIAL_TOPUP_HEADROOM_PERCENT = 35n;
 /** Fixed remaining headroom that triggers every later top-up ($0.50). */
@@ -522,6 +524,8 @@ export class BuyerPaymentManager {
   private readonly _minWorkerAttestationLevel: 1 | 2 | 3 | undefined;
   private readonly _allowedWorkerVerifiers: ReadonlySet<string> | undefined;
   private readonly _workerRegistrationCache: WorkerRegistrationCache | null;
+  /** Verified receipts retained per channel while a pending top-up caps the signed cumulative amount. */
+  private readonly _pendingTopUpReceipts = new Map<string, { channelId: string; entries: DeferredInferenceReceipt[] }>();
 
   constructor(identity: BuyerIdentity, config: BuyerPaymentConfig, channelStore: BuyerChannelStore, sellerAddressResolver?: SellerAddressResolver) {
     this._identity = identity;
@@ -906,6 +910,7 @@ export class BuyerPaymentManager {
   private _dropRequestRecords(sellerPeerId: string): void {
     this._requestLedgers.delete(sellerPeerId);
     this._workerCreditDue.delete(sellerPeerId);
+    this._pendingTopUpReceipts.delete(sellerPeerId);
   }
 
   /**
@@ -1252,17 +1257,24 @@ export class BuyerPaymentManager {
       if (usage) usageMeta = this._advanceByResponse(usageMeta, service, usage, costUsdc);
     }
     const credit = this._creditWorkers(sellerPeerId, usageMeta, nextCumulative - currentCumulative, counted, nextCumulative);
+    const receiptPlan = this._planReceiptDrain(
+      sellerPeerId, session, nextCumulative, credit.metadata.receiptRoot,
+    );
+    const nextMeta = receiptPlan.receiptRoot && receiptPlan.receiptRoot !== credit.metadata.receiptRoot
+      ? { ...credit.metadata, receiptRoot: receiptPlan.receiptRoot }
+      : credit.metadata;
     const spendingAuth = await this._commitUpdatedSpendingAuth(
       session,
       sellerPeerId,
       nextCumulative,
-      credit.metadata,
+      nextMeta,
       { due: credit.due, verifiedCost: reopened.verifiedCost },
     );
     if (spendingAuth === 'retired') throw writeDropped(sellerPeerId);
     // A SpendingAuth committed while this one was signed already signed past the target.
     if (spendingAuth === 'superseded') return { sessionId: session.sessionId, topUp: extendNeedsTopUp };
-    this._metadata.set(sellerPeerId, credit.metadata);
+    this._metadata.set(sellerPeerId, nextMeta);
+    receiptPlan.applyQueueUpdate();
     // Reopening counted these responses toward verified cost, each whole:
     // counting one again later would count it twice. A response recorded
     // while this was signed was not counted, and stays owed.
@@ -2137,72 +2149,205 @@ export class BuyerPaymentManager {
     if (record && !record.costCounted) record.wireHashes = { requestHash, responseHash };
   }
 
+  private _drainPendingTopUpReceipts(
+    sellerPeerId: string,
+    sessionId: string,
+    signedCumulative: bigint,
+    currentRoot: string | undefined,
+    retainOnly: boolean,
+  ): { root: string | undefined; nextEntries: DeferredInferenceReceipt[]; queueChanged: boolean } {
+    const existing = this._pendingTopUpReceipts.get(sellerPeerId);
+    const existingEntries = existing && existing.channelId === sessionId ? existing.entries : [];
+    const nextEntries: DeferredInferenceReceipt[] = [];
+    let root = currentRoot;
+    let queueChanged = existing !== undefined && existing.channelId !== sessionId;
+    let brokenChain = false;
+
+    for (const entry of existingEntries) {
+      if (brokenChain) {
+        queueChanged = true;
+        continue;
+      }
+      // Strict FIFO: once an earlier queued entry is not covered yet, stop draining later entries.
+      if (!retainOnly && nextEntries.length === 0 && entry.cumulativeAmount <= signedCumulative) {
+        const advanced = appendReceiptToRoot(root, entry.leaf, entry.index, entry.siblings);
+        if (advanced) {
+          root = advanced;
+          queueChanged = true;
+          debugLog(`[BuyerPayment] Queued inference receipt #${entry.index} signed in at cumulative=${signedCumulative}`);
+        } else {
+          brokenChain = true;
+          queueChanged = true;
+        }
+      } else {
+        nextEntries.push(entry);
+      }
+    }
+
+    return { root, nextEntries, queueChanged };
+  }
+
+  private _makeQueueUpdater(
+    sellerPeerId: string,
+    sessionId: string,
+    nextEntries: DeferredInferenceReceipt[],
+    queueChanged: boolean,
+  ): () => void {
+    return () => {
+      if (!queueChanged) return;
+      if (nextEntries.length === 0) {
+        this._pendingTopUpReceipts.delete(sellerPeerId);
+      } else {
+        this._pendingTopUpReceipts.set(sellerPeerId, { channelId: sessionId, entries: nextEntries });
+      }
+    };
+  }
+
   /**
-   * The receipt root to sign with a NeedAuth's receipt added, or undefined when
-   * the frame has none the buyer can vouch for. A receipt never decides a
-   * payment: one that fails a check is left out and the request is paid as
-   * it would be without it.
+   * Drain any retained top-up receipts covered by `signedCumulative` for
+   * signing paths that do not carry an incoming NeedAuth receipt.
    */
-  private _verifyReceiptForNeedAuth(
+  private _planReceiptDrain(
     sellerPeerId: string,
     session: StoredChannel,
-    payload: NeedAuthPayload,
+    signedCumulative: bigint,
+    currentRoot: string | undefined,
+  ): { receiptRoot: string | undefined; applyQueueUpdate: () => void } {
+    if (!this._workersDomain) {
+      return { receiptRoot: currentRoot, applyQueueUpdate: () => {} };
+    }
+    const { root, nextEntries, queueChanged } = this._drainPendingTopUpReceipts(
+      sellerPeerId, session.sessionId, signedCumulative, currentRoot, false,
+    );
+    return {
+      receiptRoot: root,
+      applyQueueUpdate: this._makeQueueUpdater(sellerPeerId, session.sessionId, nextEntries, queueChanged),
+    };
+  }
+
+  /**
+   * Plan the receipt root and pending-queue transition for a NeedAuth at
+   * `signedCumulative`. Drains covered retained receipts in ascending index
+   * order, verifies any incoming `payload.receipt` locally once (signature and
+   * Merkle append proof), performs an async on-chain worker registration lookup
+   * only when required (failing open on RPC errors/timeouts), and enforces
+   * worker attestation policy before accepting or deferring. Returns `null` if
+   * the session was retired during an async lookup. The returned
+   * `applyQueueUpdate()` must be called only after the commit succeeds.
+   */
+  private async _planReceiptTransition(
+    sellerPeerId: string,
+    session: StoredChannel,
+    payload: NeedAuthPayload | undefined,
     record: DeliveredResponse | undefined,
     acceptedCost: bigint,
     signedCumulative: bigint,
     currentRoot: string | undefined,
-    nowSecs: number,
-  ): VerifiedReceiptAppend | null {
-    if (!this._workersDomain || !payload.receipt) return null;
-    const leftOut = (problem: string): null => {
-      debugWarn(`[BuyerPayment] Inference receipt for request ${payload.requestId ?? '(none)'} from ${sellerPeerId.slice(0, 12)}... left out: ${problem}`);
-      return null;
-    };
-    if (!record?.wireHashes) return leftOut('the buyer holds no hashes of the response');
-    if (acceptedCost <= 0n || !hasPositiveCost(payload.lastRequestCost) || BigInt(payload.lastRequestCost!) !== acceptedCost) {
-      return leftOut('its cost was not accepted in full');
+    options?: { retainOnly?: boolean },
+  ): Promise<{ session: StoredChannel; receiptRoot: string | undefined; applyQueueUpdate: () => void } | null> {
+    if (!this._workersDomain) {
+      return { session, receiptRoot: currentRoot, applyQueueUpdate: () => {} };
     }
-    try {
-      const verified = verifyReceiptAppend(payload.receipt, {
-        domain: this._workersDomain,
-        channelId: session.sessionId,
-        sellerAddress: session.sellerEvmAddr,
-        requestHash: record.wireHashes.requestHash,
-        responseHash: record.wireHashes.responseHash,
-        cost: acceptedCost,
-        signedCumulative,
-        currentRoot,
-        nowSecs,
-        minWorkerLevel: this._minWorkerAttestationLevel,
-        allowedVerifiers: this._allowedWorkerVerifiers,
-      });
-      if ('problem' in verified) return leftOut(verified.problem);
-      return verified;
-    } catch (err) {
-      return leftOut(err instanceof Error ? err.message : String(err));
-    }
-  }
+    const retainOnly = options?.retainOnly === true;
+    const drained = this._drainPendingTopUpReceipts(
+      sellerPeerId, session.sessionId, signedCumulative, currentRoot, retainOnly,
+    );
+    let root = drained.root;
+    const nextEntries = drained.nextEntries;
+    let queueChanged = drained.queueChanged;
+    let liveSession = session;
 
-  private _applyReceiptPolicy(
-    sellerPeerId: string,
-    session: StoredChannel,
-    payload: NeedAuthPayload,
-    verified: VerifiedReceiptAppend | null,
-    workerRegistration?: WorkerRegistrationCheck | null,
-  ): string | undefined {
-    if (!verified) return undefined;
-    const checked = checkWorkerRegistrationPolicy(verified, {
-      sellerAddress: session.sellerEvmAddr,
-      workerRegistration,
-      minWorkerLevel: this._minWorkerAttestationLevel,
-      allowedVerifiers: this._allowedWorkerVerifiers,
-    });
-    if ('problem' in checked) {
-      debugWarn(`[BuyerPayment] Inference receipt for request ${payload.requestId ?? '(none)'} from ${sellerPeerId.slice(0, 12)}... left out: ${checked.problem}`);
-      return undefined;
+    if (payload?.receipt) {
+      const leftOut = (problem: string): void => {
+        debugWarn(`[BuyerPayment] Inference receipt for request ${payload.requestId ?? '(none)'} from ${sellerPeerId.slice(0, 12)}... left out: ${problem}`);
+      };
+      if (!record?.wireHashes) {
+        leftOut('the buyer holds no hashes of the response');
+      } else if (acceptedCost <= 0n || !hasPositiveCost(payload.lastRequestCost) || BigInt(payload.lastRequestCost!) !== acceptedCost) {
+        leftOut('its cost was not accepted in full');
+      } else {
+        try {
+          const projectedRoot = nextEntries.at(-1)?.projectedRoot ?? root;
+          const verified = verifyReceiptAppend(payload.receipt, {
+            domain: this._workersDomain,
+            channelId: liveSession.sessionId,
+            sellerAddress: liveSession.sellerEvmAddr,
+            requestHash: record.wireHashes.requestHash,
+            responseHash: record.wireHashes.responseHash,
+            cost: acceptedCost,
+            signedCumulative,
+            currentRoot: root,
+            nowSecs: Math.floor(Date.now() / 1000),
+            minWorkerLevel: this._minWorkerAttestationLevel,
+            allowedVerifiers: this._allowedWorkerVerifiers,
+          }, { allowDefer: true, projectedRoot });
+
+          if ('problem' in verified) {
+            leftOut(verified.problem);
+          } else {
+            const deferred = verified.deferred?.receipt;
+            let deferBlockedReason: string | null = null;
+            if (deferred) {
+              const lastQueued = nextEntries.at(-1);
+              if (
+                lastQueued !== undefined
+                && (deferred.index <= lastQueued.index || deferred.cumulativeAmount < lastQueued.cumulativeAmount)
+              ) {
+                deferBlockedReason =
+                  `deferred receipt #${deferred.index} (cumulative ${deferred.cumulativeAmount}) ` +
+                  `does not follow queued #${lastQueued.index} (cumulative ${lastQueued.cumulativeAmount})`;
+              } else if (nextEntries.length >= MAX_PENDING_TOPUP_RECEIPTS) {
+                deferBlockedReason = `pending top-up receipt queue full (${MAX_PENDING_TOPUP_RECEIPTS})`;
+              }
+            }
+
+            if (deferBlockedReason !== null) {
+              leftOut(deferBlockedReason);
+            } else if (!verified.deferred && retainOnly) {
+              // No SpendingAuth is signed in retainOnly mode, so an already-covered receipt cannot be anchored here.
+            } else {
+              let workerRegistration: WorkerRegistrationCheck | null | undefined;
+              if (verified.needsRegistration && this._workerRegistrationCache) {
+                workerRegistration = await this._workerRegistrationCache.lookup(verified.worker, verified.servedAt).catch(() => null);
+                const current = this.getActiveSession(sellerPeerId);
+                if (current?.sessionId !== liveSession.sessionId) return null;
+                liveSession = current;
+              }
+              const evaluated = finalizeReceiptEvaluation(verified, {
+                sellerAddress: liveSession.sellerEvmAddr,
+                workerRegistration,
+                minWorkerLevel: this._minWorkerAttestationLevel,
+                allowedVerifiers: this._allowedWorkerVerifiers,
+              });
+              if (evaluated.status === 'accepted' && !retainOnly) {
+                root = evaluated.root;
+                // Incoming receipt extended the live root directly; any older queued entries built on a pre-advance root are obsolete.
+                if (nextEntries.length > 0) {
+                  nextEntries.length = 0;
+                  queueChanged = true;
+                }
+                debugLog(`[BuyerPayment] Inference receipt #${evaluated.index} for request ${payload.requestId} signed in`);
+              } else if (evaluated.status === 'deferred') {
+                nextEntries.push(evaluated.receipt);
+                queueChanged = true;
+                debugLog(`[BuyerPayment] Inference receipt #${evaluated.receipt.index} for request ${payload.requestId} retained until cumulative reaches ${evaluated.receipt.cumulativeAmount}`);
+              } else if (evaluated.status === 'rejected') {
+                leftOut(evaluated.problem);
+              }
+            }
+          }
+        } catch (err) {
+          // Nothing a seller sends should get here; if it does, the payment still goes ahead.
+          leftOut(err instanceof Error ? err.message : String(err));
+        }
+      }
     }
-    debugLog(`[BuyerPayment] Inference receipt #${checked.index} for request ${payload.requestId} signed in`);
-    return checked.root;
+
+    return {
+      session: liveSession,
+      receiptRoot: root,
+      applyQueueUpdate: this._makeQueueUpdater(sellerPeerId, liveSession.sessionId, nextEntries, queueChanged),
+    };
   }
 
   /**
@@ -2542,7 +2687,12 @@ export class BuyerPaymentManager {
     const countedCosts = counted.map(([requestId, record]) => [requestId, record.costUsdc] as const);
     const credit = this._creditWorkers(sellerPeerId, usageMeta, signedDelta, countedCosts, newAmount);
     newAmount = this._amountWithWorkerCredit(sellerPeerId, prevAmount, newAmount, credit.metadata !== usageMeta);
-    const newMeta = credit.metadata;
+    const receiptPlan = this._planReceiptDrain(
+      sellerPeerId, session, newAmount, credit.metadata.receiptRoot,
+    );
+    const newMeta = receiptPlan.receiptRoot && receiptPlan.receiptRoot !== credit.metadata.receiptRoot
+      ? { ...credit.metadata, receiptRoot: receiptPlan.receiptRoot }
+      : credit.metadata;
     debugLog(
       `[BuyerPayment] signPerRequestAuth #${newMeta.cumulativeRequestCount}: ` +
       `thisReq in=${estimatedInputTokens} out=${estimatedOutputTokens} | ` +
@@ -2579,6 +2729,7 @@ export class BuyerPaymentManager {
     this._cumulativeAmount.set(sellerPeerId, newAmount);
     this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
     this._metadata.set(sellerPeerId, newMeta);
+    receiptPlan.applyQueueUpdate();
     // Counted: no later NeedAuth may claim a cost for them.
     for (const [requestId] of counted) ledger!.delete(requestId);
     this._commitWorkerCredit(sellerPeerId, credit.due, countedCosts);
@@ -2970,8 +3121,8 @@ export class BuyerPaymentManager {
       if (record) ledger!.delete(payload.requestId!);
       this._commitWorkerCredit(sellerPeerId, credit.due, countedCosts);
     };
-    const accountForResponseWithoutFullAdvance = async (): Promise<void> => {
-      if (!record) return;
+    const accountForResponseWithoutFullAdvance = async (): Promise<boolean> => {
+      if (!record) return true;
       const counted = [[payload.requestId!, verifiedCostDelta] as const];
       const usage = record.usage ?? {
         inputTokens: paidInputTokens,
@@ -2983,35 +3134,54 @@ export class BuyerPaymentManager {
       const credit = this._creditWorkers(sellerPeerId, usageMeta, 0n, counted, currentCumulative);
       const workerCredit = { due: credit.due, verifiedCost: nextVerifiedCost };
       if (credit.metadata === usageMeta) {
+        const receiptPlan = await this._planReceiptTransition(
+          sellerPeerId, session!, payload, record, verifiedCostDelta, currentCumulative, this._metadata.get(sellerPeerId)?.receiptRoot, { retainOnly: true },
+        );
+        if (!receiptPlan) return false;
+        session = receiptPlan.session;
         // No worker to credit now: nothing is signed, and the record stays, counted at no cost, for
         // its usage. Worker credit it leaves owed, and a pool's verified cost, are stored with the
         // channel, so a restart still pays it and knows the headroom left.
         if (credit.due.size > 0 || this._workerCreditDue.has(sellerPeerId) || this.isWorkerSeller(sellerPeerId)) {
-          const stored = this._isLive(session!) ? this._channelStore.getChannel(session!.sessionId) : null;
-          if (!stored) return;
+          const stored = this._isLive(session) ? this._channelStore.getChannel(session.sessionId) : null;
+          if (!stored) return false;
           await this._commitAuthorization(
             { ...stored, workerCreditDue: this._encodeWorkerCredit(sellerPeerId, workerCredit, BigInt(stored.authMax)), updatedAt: Date.now() },
             this._sanitizeMetadata(this._metadata.get(sellerPeerId)),
           );
-          if (!this._isLive(session!)) return;
+          if (!this._isLive(session)) return false;
         }
         // The seller bills it after all, so a zero-cost frame that came first no
         // longer keeps its usage out of what the close signs.
         ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true, sellerBilledNothing: false });
         this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
         this._commitWorkerCredit(sellerPeerId, credit.due, counted);
-        return;
+        receiptPlan.applyQueueUpdate();
+        return true;
       }
       // The session as it is when this runs (a deposit read may have replaced it with a non-null one).
-      await this._signWorkerCredit(session!, sellerPeerId, currentCumulative, credit.metadata, workerCredit, {
+      const workerCreditAmount = this._amountWithWorkerCredit(sellerPeerId, currentCumulative, currentCumulative, true);
+      const receiptPlan = await this._planReceiptTransition(
+        sellerPeerId, session!, payload, record, verifiedCostDelta, workerCreditAmount, credit.metadata.receiptRoot,
+      );
+      if (!receiptPlan) return false;
+      session = receiptPlan.session;
+      const creditWithReceipt = receiptPlan.receiptRoot && receiptPlan.receiptRoot !== credit.metadata.receiptRoot
+        ? { ...credit, metadata: { ...credit.metadata, receiptRoot: receiptPlan.receiptRoot } }
+        : credit;
+      await this._signWorkerCredit(session, sellerPeerId, currentCumulative, creditWithReceipt.metadata, workerCredit, {
         requestId: payload.requestId ?? null,
         usage,
         paymentMux,
-        onCommitted: () => recordCommittedNeedAuth(credit, counted),
+        onCommitted: () => {
+          recordCommittedNeedAuth(creditWithReceipt, counted);
+          receiptPlan.applyQueueUpdate();
+        },
       });
+      return true;
     };
     if (coveredByHeadroom) {
-      await accountForResponseWithoutFullAdvance();
+      if (!await accountForResponseWithoutFullAdvance()) return false;
       debugLog(`[BuyerPayment] NeedAuth: request ${payload.requestId} is covered by signed headroom (required=${requiredCumulativeAmount} <= current=${currentCumulative})`);
       return false;
     }
@@ -3020,7 +3190,7 @@ export class BuyerPaymentManager {
     // with no work to show for it. Only the buyer's own 402 retry reopens it
     // (extendCurrentSpendingAuth), and only for responses the buyer received.
     if (maxSignable <= currentCumulative && !needsTopUp) {
-      await accountForResponseWithoutFullAdvance();
+      if (!await accountForResponseWithoutFullAdvance()) return false;
       debugWarn(
         `[BuyerPayment] NeedAuth: maxSignable=${maxSignable} <= currentCumulative=${currentCumulative} — overdraft limit reached`,
       );
@@ -3065,7 +3235,7 @@ export class BuyerPaymentManager {
     }
     if (effectiveAmount <= currentCumulative) {
       // Nothing to sign; a top-up still extends the ceiling for the next round.
-      await accountForResponseWithoutFullAdvance();
+      if (!await accountForResponseWithoutFullAdvance()) return false;
       debugWarn(
         `[BuyerPayment] NeedAuth: effectiveAmount=${effectiveAmount} <= currentCumulative=${currentCumulative} — cannot advance`,
       );
@@ -3091,27 +3261,6 @@ export class BuyerPaymentManager {
         attributedInputTokens = BigInt(imagePromptTokens(requestBilling));
       }
     }
-    // Verify receipt signature and Merkle append proof once locally before any on-chain lookup;
-    // any RPC failure or timeout stays fail-open and never blocks payment.
-    const receiptNowSecs = Math.floor(Date.now() / 1000);
-    const verifiedReceipt = this._verifyReceiptForNeedAuth(
-      sellerPeerId,
-      session,
-      payload,
-      record,
-      verifiedCostDelta,
-      effectiveAmount,
-      this._metadata.get(sellerPeerId)?.receiptRoot,
-      receiptNowSecs,
-    );
-    let workerRegistration: WorkerRegistrationCheck | null | undefined;
-    if (verifiedReceipt?.needsRegistration && this._workerRegistrationCache) {
-      workerRegistration = await this._workerRegistrationCache.lookup(verifiedReceipt.worker, verifiedReceipt.servedAt).catch(() => null);
-      const current = this.getActiveSession(sellerPeerId);
-      if (current?.sessionId !== session.sessionId) return false;
-      session = current;
-    }
-
     const usageMeta = this._advanceUsageMetadata(
       this._metadata.get(sellerPeerId),
       buyerService,
@@ -3130,9 +3279,16 @@ export class BuyerPaymentManager {
     // A verified worker answer counted here is credited to its worker.
     const countedCosts = record ? [[payload.requestId!, verifiedCostDelta] as const] : [];
     const credited = this._creditWorkers(sellerPeerId, usageMeta, signedDelta, countedCosts, effectiveAmount);
-    // The response's inference receipt, when the seller sent one the buyer can vouch for, goes into the signed root.
-    const receiptRoot = this._applyReceiptPolicy(sellerPeerId, session, payload, verifiedReceipt, workerRegistration);
-    const credit = receiptRoot ? { ...credited, metadata: { ...credited.metadata, receiptRoot } } : credited;
+    // Drain any queued receipts now covered by effectiveAmount, then verify this frame's receipt
+    // once locally and enforce worker registration policy (failing open on RPC errors) before accepting or deferring.
+    const receiptPlan = await this._planReceiptTransition(
+      sellerPeerId, session, payload, record, verifiedCostDelta, effectiveAmount, credited.metadata.receiptRoot,
+    );
+    if (!receiptPlan) return false;
+    session = receiptPlan.session;
+    const credit = receiptPlan.receiptRoot && receiptPlan.receiptRoot !== credited.metadata.receiptRoot
+      ? { ...credited, metadata: { ...credited.metadata, receiptRoot: receiptPlan.receiptRoot } }
+      : credited;
     const newMeta = credit.metadata;
     // Persistence and transport failures must propagate to the connection
     // owner. In particular, swallowing an IndexedDB failure leaves the browser
@@ -3146,6 +3302,7 @@ export class BuyerPaymentManager {
     );
     if (typeof spendingAuth === 'string') return false;
     recordCommittedNeedAuth(credit, countedCosts);
+    receiptPlan.applyQueueUpdate();
     this._reportSpend({
       sellerPeerId,
       requestId: payload.requestId ?? null,
